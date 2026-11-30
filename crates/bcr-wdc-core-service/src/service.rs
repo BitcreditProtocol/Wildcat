@@ -499,13 +499,14 @@ impl Service {
                         signature: signature.clone(),
                     },
                 ));
-            let (rs, secrets) = premint
-                .secrets
-                .into_iter()
-                .map(|premint| (premint.r, premint.secret))
-                .unzip();
-            let c_keys = core_keys::to_keyset(&keyset, None).keys;
-            let proofs = cashu::dhke::construct_proofs(signatures.clone(), rs, secrets, &c_keys)?;
+            // keeps the DLEQ proofs, the treasury vault needs them to swap these proofs later on
+            let c_keyset = core_keys::to_keyset(&keyset, None);
+            let mut proofs = Vec::with_capacity(signatures.len());
+            for (signature, secret) in signatures.iter().cloned().zip(premint.secrets) {
+                proofs.push(signature::unblind_ecash_signature(
+                    &c_keyset, secret, signature,
+                )?);
+            }
             generated.signatures.extend(signatures);
             generated.proofs.extend(proofs);
         }
