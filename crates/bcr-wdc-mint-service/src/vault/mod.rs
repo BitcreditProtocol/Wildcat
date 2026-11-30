@@ -1,12 +1,12 @@
 // ----- standard library imports
 // ----- extra library imports
 use async_trait::async_trait;
-use bcr_common::cashu;
+use bcr_common::{cashu, ecash};
 // ----- local modules
 mod clients;
 mod service;
 // ----- local imports
-use crate::error::Result;
+use crate::{error::Result, TStamp};
 
 // ----- end imports
 
@@ -27,4 +27,14 @@ pub trait Repository: Send + Sync {
 pub trait WildcatClient: Send + Sync {
     async fn check_spent(&self, proofs: Vec<cashu::PublicKey>) -> Result<Vec<cashu::ProofState>>;
     fn unit(&self) -> cashu::CurrencyUnit;
+    async fn keys(&self, kid: cashu::Id) -> Result<ecash::KeySet>;
+    /// canonical committed swap (beta attestation, mint commitment, swap), so clowder is
+    /// informed of the movement. Every input must carry its DLEQ proof for the attestation.
+    /// The mint commits as alpha, so no fee is charged: outputs must match inputs in value
+    async fn swap(
+        &self,
+        inputs: Vec<cashu::Proof>,
+        outputs: Vec<cashu::BlindedMessage>,
+        now: TStamp,
+    ) -> Result<Vec<cashu::BlindSignature>>;
 }
