@@ -387,7 +387,7 @@ impl Service {
         let fees_pre = generate_fee_premints(&self.wdc, &c_inputs, op.fees).await?;
         let fees_signatures = self.wdc.sign(fees_pre.blinded_messages()).await?;
         let keyset = self.wdc.keyset(fees_pre.keyset_id).await?;
-        let fees = extract_proofs(fees_pre, fees_signatures.clone(), keyset.into())?;
+        let fees = extract_proofs(fees_pre, fees_signatures.clone(), &keyset)?;
         let network_fee = op
             .network_fee()
             .ok_or_else(|| Error::Internal(format!("meltop {qid} has inconsistent amounts")))?;
@@ -480,17 +480,18 @@ async fn generate_fee_premints(
     Ok(pre)
 }
 
+/// keeps the DLEQ proofs, the vault needs them to swap these proofs later on
 fn extract_proofs(
     premint: cashu::PreMintSecrets,
     signatures: Vec<cashu::BlindSignature>,
-    keys: cashu::KeySet,
+    keyset: &ecash::KeySet,
 ) -> Result<Vec<cashu::Proof>> {
-    let (rs, secrets) = premint
-        .secrets
-        .into_iter()
-        .map(|secret| (secret.r, secret.secret))
-        .unzip();
-    let prfs = cashu::dhke::construct_proofs(signatures, rs, secrets, &keys.keys)?;
+    let mut prfs = Vec::with_capacity(signatures.len());
+    for (signature, secret) in signatures.into_iter().zip(premint.secrets) {
+        let proof =
+            bcr_common::core::signature::unblind_ecash_signature(keyset, secret, signature)?;
+        prfs.push(proof);
+    }
     Ok(prfs)
 }
 

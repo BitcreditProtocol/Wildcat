@@ -290,6 +290,8 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         };
     let wdccl = vault::WildcatCl {
         core: core_client.clone(),
+        clowder: clowder_client.clone(),
+        my_pk,
     };
     let url_response = clowder_client
         .get_mint_url(&my_pk)
@@ -302,6 +304,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         wdc_cl: Box::new(wdccl),
         my_url,
         mint_id: bcr_common::core::NodeId::new(my_pk, info.network),
+        mergelock: Default::default(),
     };
 
     // cache
