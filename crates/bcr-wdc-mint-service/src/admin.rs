@@ -13,7 +13,7 @@ use bcr_common::{
 use crate::{
     core, ebill,
     error::{Error, Result},
-    vault,
+    vault, ClowderClient,
 };
 
 // ----- end imports
@@ -41,13 +41,17 @@ pub async fn recover_tokens(
     Ok(Json(wire_swap::RecoverResponse {}))
 }
 
-#[tracing::instrument(level = tracing::Level::DEBUG, skip(vault_srvc, core_srvc))]
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(vault_srvc, core_srvc, clowder))]
 pub async fn generate_fees_token(
     State(vault_srvc): State<Arc<vault::Service>>,
     State(core_srvc): State<Arc<core::Service>>,
+    State(clowder): State<Arc<ClowderClient>>,
 ) -> Result<Json<wire_treasury::FeesTokenResponse>> {
     let now = time::OffsetDateTime::now_utc();
-    let wdc_cl = vault::WildcatCl { core: core_srvc };
+    let wdc_cl = vault::WildcatCl {
+        core: core_srvc,
+        clowder,
+    };
     let token = vault_srvc.generate_token(&wdc_cl, now).await?;
     let total = token.value()?.to_u64();
     let unit = token

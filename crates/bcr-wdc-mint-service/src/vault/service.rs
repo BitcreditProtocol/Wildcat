@@ -1,7 +1,11 @@
 // ----- standard library imports
+use std::collections::HashMap;
 // ----- extra library imports
-use bcr_common::cashu;
-use bcr_common::core::NodeId;
+use bcr_common::{
+    cashu::{self, ProofsMethods},
+    core::{signature::unblind_ecash_signature, NodeId},
+};
+use bcr_wdc_utils::keys as keys_utils;
 // ----- local imports
 use crate::{
     error::Result,
@@ -11,14 +15,25 @@ use crate::{
 
 // ----- end imports
 
+/// below this many mergeable proofs the vault does not merge: every merge spends proofs whose
+/// replacements exist only in memory until stored, so merges are kept rare
+const MERGE_THRESHOLD: usize = 16;
+
 pub struct Service {
     pub repo: Box<dyn Repository>,
     pub my_url: cashu::MintUrl,
     pub mint_id: NodeId,
+    /// serializes token generation, so two concurrent merges never swap the same proofs
+    pub mergelock: tokio::sync::Mutex<()>,
 }
 
 impl Service {
-    async fn clean_local(&self, wdc_cl: &dyn WildcatClient) -> Result<Vec<cashu::PublicKey>> {
+    /// drops the spent proofs and returns the ys of the others: the unspent ones and the
+    /// ones in any other state (e.g. reserved by a pending swap)
+    async fn clean_local(
+        &self,
+        wdc_cl: &dyn WildcatClient,
+    ) -> Result<(Vec<cashu::PublicKey>, Vec<cashu::PublicKey>)> {
         let ys = self.repo.list_ys().await?;
         let states = wdc_cl.check_spent(ys).await?;
         let (spent, unspent): (Vec<_>, Vec<_>) = states
@@ -26,8 +41,12 @@ impl Service {
             .partition(|s| matches!(s.state, cashu::State::Spent));
         let spent_ys: Vec<_> = spent.into_iter().map(|s| s.y).collect();
         self.repo.delete_proofs(&spent_ys).await?;
+        let (unspent, others): (Vec<_>, Vec<_>) = unspent
+            .into_iter()
+            .partition(|s| matches!(s.state, cashu::State::Unspent));
         let unspent_ys: Vec<_> = unspent.into_iter().map(|s| s.y).collect();
-        Ok(unspent_ys)
+        let other_ys: Vec<_> = others.into_iter().map(|s| s.y).collect();
+        Ok((unspent_ys, other_ys))
     }
 
     /// Stores proofs as given. Spent proofs are filtered by `clean_local` when a token is
@@ -37,13 +56,87 @@ impl Service {
         Ok(())
     }
 
+    /// swaps `proofs` into fewer, larger ones and replaces them in the vault.
+    /// Returns the proofs the vault holds afterwards
+    async fn merge(
+        &self,
+        wdc_cl: &dyn WildcatClient,
+        proofs: Vec<cashu::Proof>,
+        now: TStamp,
+    ) -> Result<Vec<cashu::Proof>> {
+        // the beta attestation needs the DLEQ proof, proofs stored without it cannot be swapped
+        let (inputs, mut kept): (Vec<cashu::Proof>, Vec<cashu::Proof>) =
+            proofs.into_iter().partition(|p| p.dleq.is_some());
+        if inputs.len() < MERGE_THRESHOLD {
+            kept.extend(inputs);
+            return Ok(kept);
+        }
+        // the swap is free of charge: each keyset gets back the full value of its inputs
+        let mut plan: HashMap<cashu::Id, cashu::Amount> = HashMap::new();
+        for input in &inputs {
+            let amount = plan.entry(input.keyset_id).or_insert(cashu::Amount::ZERO);
+            *amount += input.amount;
+        }
+        let mut keysets = HashMap::with_capacity(plan.len());
+        for kid in plan.keys() {
+            keysets.insert(*kid, wdc_cl.keys(*kid).await?);
+        }
+        let mut premints = Vec::with_capacity(plan.len());
+        for (kid, amount) in plan {
+            let keyset = keysets.get(&kid).expect("plan keysets come from inputs");
+            let premint = cashu::PreMintSecrets::random(
+                kid,
+                amount,
+                &cashu::amount::SplitTarget::None,
+                &keys_utils::to_fee_and_amounts(keyset),
+            )?;
+            premints.push(premint);
+        }
+        let outputs: Vec<cashu::BlindedMessage> =
+            premints.iter().flat_map(|p| p.blinded_messages()).collect();
+        if outputs.len() >= inputs.len() {
+            // nothing to gain, e.g. the vault holds many keysets each with few proofs
+            kept.extend(inputs);
+            return Ok(kept);
+        }
+        let secrets: Vec<cashu::PreMint> = premints.into_iter().flat_map(|p| p.secrets).collect();
+        tracing::info!(
+            "vault merging {} proofs into {}",
+            inputs.len(),
+            outputs.len()
+        );
+        let input_ys = inputs.ys()?;
+        let signatures = wdc_cl.swap(inputs, outputs, now).await?;
+        let mut merged = Vec::with_capacity(signatures.len());
+        for (signature, premint) in signatures.into_iter().zip(secrets) {
+            let amount = signature.amount;
+            let keyset = keysets
+                .get(&signature.keyset_id)
+                .expect("output keysets come from inputs");
+            match unblind_ecash_signature(keyset, premint, signature) {
+                Ok(proof) => merged.push(proof),
+                Err(e) => tracing::error!("vault merge unblind failed, lost {amount}: {e}"),
+            }
+        }
+        self.repo.store_proofs(merged.clone()).await?;
+        self.repo.delete_proofs(&input_ys).await?;
+        kept.extend(merged);
+        Ok(kept)
+    }
+
     pub async fn generate_token(
         &self,
         wdc_cl: &dyn WildcatClient,
         now: TStamp,
     ) -> Result<bcr_common::wallet::Token> {
-        let unspent_ys = self.clean_local(wdc_cl).await?;
-        let proofs = self.repo.load_proofs(unspent_ys).await?;
+        let _locked = self.mergelock.lock().await;
+        let (unspent_ys, other_ys) = self.clean_local(wdc_cl).await?;
+        // core refuses to swap proofs that are not unspent, so only those are merged
+        let unspent = self.repo.load_proofs(unspent_ys).await?;
+        let mut proofs = self.merge(wdc_cl, unspent, now).await?;
+        if !other_ys.is_empty() {
+            proofs.extend(self.repo.load_proofs(other_ys).await?);
+        }
         let proofs: bcr_common::ecash::Proofs = proofs.into_iter().map(Into::into).collect();
         let memo = format!("Treasury token generated at {now}");
         let token =
@@ -57,9 +150,188 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::{MockRepository, MockWildcatClient};
-    use bcr_common::{cashu::ProofsMethods, core, core_tests, wallet::Token};
+    use crate::{
+        persistence::inmemory::VaultMap,
+        vault::{MockRepository, MockWildcatClient},
+    };
+    use bcr_common::{core, core_tests, ecash, wallet::Token};
     use std::str::FromStr;
+
+    fn unspent_states(ys: Vec<cashu::PublicKey>) -> Result<Vec<cashu::ProofState>> {
+        Ok(ys
+            .into_iter()
+            .map(|y| cashu::ProofState {
+                y,
+                state: cashu::State::Unspent,
+                witness: None,
+            })
+            .collect())
+    }
+
+    /// proofs as the mint issues them, carrying their DLEQ proof
+    fn issue_proofs(keyset: &ecash::MintKeySet, amounts: &[u64]) -> Vec<cashu::Proof> {
+        let kid = cashu::Id::from(keyset.id);
+        let pub_keyset = core::keys::to_keyset(keyset, None);
+        amounts
+            .iter()
+            .map(|amount| {
+                let premint = cashu::PreMintSecrets::random(
+                    kid,
+                    cashu::Amount::from(*amount),
+                    &cashu::amount::SplitTarget::None,
+                    &keys_utils::to_fee_and_amounts(&pub_keyset),
+                )
+                .unwrap();
+                let secret = premint.secrets.into_iter().next().unwrap();
+                let signature =
+                    core::signature::sign_ecash(keyset, &secret.blinded_message).unwrap();
+                unblind_ecash_signature(&pub_keyset, secret, signature).unwrap()
+            })
+            .collect()
+    }
+
+    /// a mint that knows `keyset` and signs whatever the swap asks for, free of charge
+    fn signing_wdc_cl(keyset: ecash::MintKeySet) -> MockWildcatClient {
+        let mut wdc_cl = MockWildcatClient::new();
+        wdc_cl.expect_check_spent().returning(unspent_states);
+        let pub_keyset = core::keys::to_keyset(&keyset, None);
+        wdc_cl
+            .expect_keys()
+            .returning(move |_| Ok(pub_keyset.clone()));
+        wdc_cl
+            .expect_swap()
+            .times(1)
+            .returning(move |inputs, outputs, _| {
+                // the beta attestation inside the swap needs the DLEQ proofs
+                assert!(inputs.iter().all(|p| p.dleq.is_some()));
+                // free of charge: the outputs carry the full value of the inputs
+                assert_eq!(
+                    inputs.iter().map(|p| u64::from(p.amount)).sum::<u64>(),
+                    outputs.iter().map(|b| u64::from(b.amount)).sum::<u64>()
+                );
+                let signatures = outputs
+                    .iter()
+                    .map(|blind| core::signature::sign_ecash(&keyset, blind).unwrap())
+                    .collect();
+                Ok(signatures)
+            });
+        wdc_cl
+    }
+
+    fn vault_service(repo: VaultMap) -> Service {
+        Service {
+            repo: Box::new(repo),
+            my_url: cashu::MintUrl::from_str("http://localhost:4343").unwrap(),
+            mint_id: core_tests::random_node_id(),
+            mergelock: Default::default(),
+        }
+    }
+
+    async fn vault_amounts(repo: &VaultMap) -> Vec<u64> {
+        let ys = repo.list_ys().await.unwrap();
+        let mut amounts: Vec<u64> = repo
+            .load_proofs(ys)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| u64::from(p.amount))
+            .collect();
+        amounts.sort();
+        amounts
+    }
+
+    fn token_amounts(token: &Token, keyset_info: ecash::MintKeySetInfo) -> Vec<u64> {
+        let mut amounts: Vec<u64> = token
+            .proofs(&[ecash::KeySetInfo::from(keyset_info)])
+            .unwrap()
+            .into_iter()
+            .map(|p| p.amount)
+            .collect();
+        amounts.sort();
+        amounts
+    }
+
+    /// the token is generated from the merged proofs, which replace the
+    /// accumulated ones in the vault
+    #[tokio::test]
+    async fn generate_token_merges_the_vault_proofs() {
+        let (keyset_info, keyset) = core_tests::generate_random_ecash_keyset();
+        let repo = VaultMap::default();
+        let mut wdc_cl = signing_wdc_cl(keyset.clone());
+        wdc_cl
+            .expect_unit()
+            .returning(|| cashu::CurrencyUnit::Custom(String::from("crsat")));
+        let service = vault_service(repo.clone());
+        service
+            .store_proofs(issue_proofs(&keyset, &[1; MERGE_THRESHOLD]))
+            .await
+            .unwrap();
+
+        let now = time::OffsetDateTime::now_utc();
+        let token = service.generate_token(&wdc_cl, now).await.unwrap();
+
+        assert_eq!(vault_amounts(&repo).await, vec![16]);
+        assert_eq!(token_amounts(&token, keyset_info), vec![16]);
+        let ys = repo.list_ys().await.unwrap();
+        let merged = repo.load_proofs(ys).await.unwrap();
+        assert!(
+            merged.iter().all(|p| p.dleq.is_some()),
+            "merged proofs stay mergeable"
+        );
+    }
+
+    /// below the threshold the vault is exported as it is
+    #[tokio::test]
+    async fn merge_skipped_below_the_threshold() {
+        let (keyset_info, keyset) = core_tests::generate_random_ecash_keyset();
+        let repo = VaultMap::default();
+        let mut wdc_cl = MockWildcatClient::new();
+        wdc_cl.expect_check_spent().returning(unspent_states);
+        let pub_keyset = core::keys::to_keyset(&keyset, None);
+        wdc_cl
+            .expect_keys()
+            .returning(move |_| Ok(pub_keyset.clone()));
+        wdc_cl
+            .expect_unit()
+            .returning(|| cashu::CurrencyUnit::Custom(String::from("crsat")));
+        // no swap expectation: nothing is merged
+        let service = vault_service(repo.clone());
+        service
+            .store_proofs(issue_proofs(&keyset, &[1, 2, 4]))
+            .await
+            .unwrap();
+
+        let now = time::OffsetDateTime::now_utc();
+        let token = service.generate_token(&wdc_cl, now).await.unwrap();
+
+        assert_eq!(vault_amounts(&repo).await, vec![1, 2, 4]);
+        assert_eq!(token_amounts(&token, keyset_info), vec![1, 2, 4]);
+    }
+
+    /// proofs without DLEQ cannot be attested, so they stay in the vault untouched
+    #[tokio::test]
+    async fn merge_leaves_out_proofs_without_dleq() {
+        let (keyset_info, keyset) = core_tests::generate_random_ecash_keyset();
+        let repo = VaultMap::default();
+        let mut wdc_cl = signing_wdc_cl(keyset.clone());
+        wdc_cl
+            .expect_unit()
+            .returning(|| cashu::CurrencyUnit::Custom(String::from("crsat")));
+        let service = vault_service(repo.clone());
+        let no_dleq =
+            core_tests::generate_random_ecash_proofs(&keyset, &[cashu::Amount::from(16_u64)]);
+        service.store_proofs(no_dleq).await.unwrap();
+        service
+            .store_proofs(issue_proofs(&keyset, &[1; MERGE_THRESHOLD]))
+            .await
+            .unwrap();
+
+        let now = time::OffsetDateTime::now_utc();
+        let token = service.generate_token(&wdc_cl, now).await.unwrap();
+
+        assert_eq!(vault_amounts(&repo).await, vec![16, 16]);
+        assert_eq!(token_amounts(&token, keyset_info), vec![16, 16]);
+    }
 
     /// The exported fee token is a V5 token that carries this mint's identity, and
     /// every proof the vault held survives the round trip through it
@@ -104,6 +376,7 @@ mod tests {
             repo: Box::new(repo),
             my_url: cashu::MintUrl::from_str("http://localhost:4343").unwrap(),
             mint_id: mint_id.clone(),
+            mergelock: Default::default(),
         };
         let now = time::OffsetDateTime::now_utc();
         let token = service.generate_token(&wdc_cl, now).await.unwrap();

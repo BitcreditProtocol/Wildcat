@@ -56,6 +56,12 @@ pub struct Service {
 }
 
 impl Service {
+    /// right after startup only beta-signed swaps go through, so pending substitute
+    /// exchanges settle before this mint swaps on its own
+    pub fn in_settle_window(&self, now: TStamp) -> bool {
+        now < self.settle_window_deadline
+    }
+
     pub fn set_minimum_fees_ppk(&self, fees_ppk: u64) -> Result<()> {
         self.min_keyset_fees_ppk.store(fees_ppk, Ordering::Relaxed);
         Ok(())
@@ -253,10 +259,10 @@ impl Service {
         )?;
         let owner = self.clowder.verify_pk(&content.wallet_key).await?;
         let signature_owner = SignatureOwner::from(owner);
-        if now < self.settle_window_deadline && !matches!(signature_owner, SignatureOwner::Beta) {
+        if self.in_settle_window(now) && !matches!(signature_owner, SignatureOwner::Beta) {
             return Err(Error::ServiceUnavailable);
         }
-        self.commit_to_swap_inner(content, now, signature_owner)
+        self.commit_to_swap_privileged(content, now, signature_owner)
             .await
     }
 
@@ -265,14 +271,14 @@ impl Service {
         request: wire_swap::SwapCommitmentRequest,
         now: TStamp,
     ) -> Result<(String, schnorr::Signature)> {
-        if now < self.settle_window_deadline {
+        if self.in_settle_window(now) {
             return Err(Error::ServiceUnavailable);
         }
-        self.commit_to_swap_inner(request, now, SignatureOwner::Unsigned)
+        self.commit_to_swap_privileged(request, now, SignatureOwner::Unsigned)
             .await
     }
 
-    async fn commit_to_swap_inner(
+    pub async fn commit_to_swap_privileged(
         &self,
         request: wire_swap::SwapCommitmentRequest,
         now: TStamp,
@@ -389,7 +395,7 @@ impl Service {
             }
             Err(error) => return Err(error),
         };
-        if now < self.settle_window_deadline && !matches!(committed.signed, SignatureOwner::Beta) {
+        if self.in_settle_window(now) && !matches!(committed.signed, SignatureOwner::Beta) {
             return Err(Error::ServiceUnavailable);
         }
         if committed.expiration < now {
@@ -451,7 +457,7 @@ impl Service {
                 commitment.to_string(),
             )));
         };
-        if now < self.settle_window_deadline && !matches!(executed.signed, SignatureOwner::Beta) {
+        if self.in_settle_window(now) && !matches!(executed.signed, SignatureOwner::Beta) {
             return Err(Error::ServiceUnavailable);
         }
         check_swap_matches_commitment(&executed, inputs, outputs)?;
@@ -517,13 +523,14 @@ impl Service {
                         signature: signature.clone(),
                     },
                 ));
-            let (rs, secrets) = premint
-                .secrets
-                .into_iter()
-                .map(|premint| (premint.r, premint.secret))
-                .unzip();
-            let c_keys = core_keys::to_keyset(&keyset, None).keys;
-            let proofs = cashu::dhke::construct_proofs(signatures.clone(), rs, secrets, &c_keys)?;
+            // keeps the DLEQ proofs, the vault needs them to swap these proofs later on
+            let c_keyset = core_keys::to_keyset(&keyset, None);
+            let mut proofs = Vec::with_capacity(signatures.len());
+            for (signature, secret) in signatures.iter().cloned().zip(premint.secrets) {
+                proofs.push(signature::unblind_ecash_signature(
+                    &c_keyset, secret, signature,
+                )?);
+            }
             generated.signatures.extend(signatures);
             generated.proofs.extend(proofs);
         }

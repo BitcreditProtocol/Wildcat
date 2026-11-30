@@ -34,10 +34,14 @@ use crate::{
 
 use bcr_common::TStamp;
 
+/// the local clowder node's REST client
+pub type ClowderClient = bcr_common::client::admin::clowder::Client;
+
 #[derive(Clone, FromRef)]
 pub struct AppController {
     pub service: Arc<service::Service>,
     pub vault: Arc<vault::Service>,
+    pub clowder: Arc<ClowderClient>,
     pub ebill: Arc<ebill::Service>,
     pub ebill_cl: Arc<EbillClient>,
     pub cache: Arc<dyn nut19::Cache>,
@@ -89,11 +93,12 @@ impl AppController {
         let my_url = cashu::MintUrl::from_str(mint_url.mint_url.as_str())
             .expect("cashu::MintUrl == reqwest::Url");
         let mint_id = bcr_common::core::NodeId::new(alpha_id, info.network);
+        let clowder = Arc::new(clowder_rest.clone());
         let ebill_clowder = ebill::ClwdrCl {
             rest: Arc::new(clowder_rest.clone()),
             nats: clowder_cl.clone(),
         };
-        let clowder = clients::ClowderCl {
+        let clowder_core = clients::ClowderCl {
             nats: clowder_cl,
             rest: clowder_rest,
         };
@@ -102,7 +107,7 @@ impl AppController {
             time::OffsetDateTime::now_utc() + time::Duration::seconds(settle_window_sec as i64);
         let service = service::Service {
             repository: repository.clone(),
-            clowder: Box::new(clowder),
+            clowder: Box::new(clowder_core),
             keygen,
             min_keyset_fees_ppk: AtomicU64::new(minimum_keyset_fees_ppk),
             max_expiry,
@@ -113,6 +118,7 @@ impl AppController {
             repo: Box::new(persistence::sqlx::DBVault::from_pool(pool.clone())),
             my_url,
             mint_id,
+            mergelock: Default::default(),
         };
         let config::Ebill { multiplier } = ebill_cfg;
         assert!(multiplier > 0, "Multiplier must be greater than zero");
@@ -126,6 +132,7 @@ impl AppController {
         let cache = Arc::new(nut19::InMemoryMap::new(cache_expiry));
         Self {
             service: Arc::new(service),
+            clowder,
             vault: Arc::new(vault),
             ebill: Arc::new(ebill),
             ebill_cl: Arc::new(ebill_cl),
@@ -139,6 +146,7 @@ where
     Cntrlr: Send + Sync + Clone + 'static,
     Arc<service::Service>: FromRef<Cntrlr>,
     Arc<vault::Service>: FromRef<Cntrlr>,
+    Arc<ClowderClient>: FromRef<Cntrlr>,
     Arc<ebill::Service>: FromRef<Cntrlr>,
     Arc<EbillClient>: FromRef<Cntrlr>,
     Arc<dyn nut19::Cache>: FromRef<Cntrlr>,
@@ -217,6 +225,7 @@ pub mod test_utils {
                 mint_kp().public_key(),
                 bitcoin::Network::Regtest,
             ),
+            mergelock: Default::default(),
         };
         let ebill = ebill::Service {
             repo: Box::new(persistence::inmemory::EbillMintOpMap::default()),
@@ -227,6 +236,10 @@ pub mod test_utils {
             EbillClient::new(client::Url::parse("http://localhost:3339").expect("ebill url"));
         AppController {
             service: Arc::new(service),
+            // never contacted: the test vault never merges
+            clowder: Arc::new(ClowderClient::new(
+                client::Url::parse("http://localhost:3340").expect("clowder url"),
+            )),
             vault: Arc::new(vault),
             ebill: Arc::new(ebill),
             ebill_cl: Arc::new(ebill_cl),
