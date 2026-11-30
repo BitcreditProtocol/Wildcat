@@ -106,13 +106,13 @@ impl Service {
             &bcr_wdc_utils::keys::to_fee_and_amounts(&keyset),
         )?;
         let signatures = self.wildcatcl.sign(&premint.blinded_messages()).await?;
-        let (rs, secrets) = premint
-            .secrets
-            .into_iter()
-            .map(|pre| (pre.r, pre.secret))
-            .unzip();
-        let keys = cashu::KeySet::from(keyset);
-        let proofs = cashu::dhke::construct_proofs(signatures.clone(), rs, secrets, &keys.keys)?;
+        // keeps the DLEQ proofs, the vault needs them to swap these proofs later on
+        let mut proofs = Vec::with_capacity(signatures.len());
+        for (signature, secret) in signatures.iter().cloned().zip(premint.secrets) {
+            let proof =
+                bcr_common::core::signature::unblind_ecash_signature(&keyset, secret, signature)?;
+            proofs.push(proof);
+        }
         Ok((signatures, proofs))
     }
 
