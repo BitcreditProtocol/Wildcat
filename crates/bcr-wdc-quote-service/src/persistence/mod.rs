@@ -1016,4 +1016,59 @@ mod tests {
             DbBillInfo::from(bill)
         );
     }
+
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_migration_carries_over_every_quote(pool: ::sqlx::PgPool) {
+        let surreal_db = surreal::DBQuotes::new(surreal_config::DBConnConfig {
+            connection: "mem://".to_string(),
+            namespace: "test".to_string(),
+            database: "test".to_string(),
+        })
+        .await
+        .unwrap();
+        let sqlx_db = sqlx::DBQuotes::from_pool(pool);
+        let mut quotes = Vec::new();
+        for i in 0..5 {
+            let mut quote = pending_quote();
+            if i % 3 == 1 {
+                quote.status = offered_status(&quote);
+            } else if i % 3 == 2 {
+                quote.status = accepted_status();
+            }
+            Repository::store(&surreal_db, quote.clone()).await.unwrap();
+            quotes.push(quote);
+        }
+        assert_eq!(surreal_db.count_quotes().await.unwrap(), quotes.len());
+
+        // batch size 2 does not divide 5, so the last batch is a partial one
+        let batch_size = 2;
+        let mut start = 0;
+        loop {
+            let batch = surreal_db.dump_quotes(start, batch_size).await.unwrap();
+            let len = batch.len();
+            for quote in batch {
+                sqlx_db.store(quote).await.unwrap();
+            }
+            start += len;
+            if len < batch_size {
+                break;
+            }
+        }
+        assert_eq!(start, quotes.len());
+
+        for quote in quotes {
+            let migrated = sqlx_db.load(quote.id).await.unwrap().unwrap();
+            assert_eq!(format!("{migrated:?}"), format!("{quote:?}"));
+        }
+        let surreal_light = surreal_db
+            .list_light(ListFilters::default(), Some(SortOrder::SubmittedAsc))
+            .await
+            .unwrap();
+        let sqlx_light = sqlx_db
+            .list_light(ListFilters::default(), Some(SortOrder::SubmittedAsc))
+            .await
+            .unwrap();
+        assert_eq!(surreal_light.len(), sqlx_light.len());
+    }
 }

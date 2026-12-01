@@ -374,6 +374,53 @@ impl DBQuotes {
             .map_err(|e| Error::QuotesRepository(anyhow!(e)))?;
         Ok(entry.is_some())
     }
+
+    pub async fn mark_migrated(&self) -> Result<()> {
+        let rid = surrealdb::RecordId::from_table_key(MIGRATIONS_TABLE, MIGRATION_KEY);
+        let entry = MigrationDBEntry {
+            id: rid.clone(),
+            migrated_at: time::OffsetDateTime::now_utc(),
+        };
+        let _: Option<MigrationDBEntry> = self
+            .db
+            .upsert(rid)
+            .content(entry)
+            .await
+            .map_err(|e| Error::QuotesRepository(anyhow!(e)))?;
+        Ok(())
+    }
+
+    pub async fn count_quotes(&self) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            count: usize,
+        }
+        let count: Option<Count> = self
+            .db
+            .query("SELECT count() FROM type::table($table) GROUP ALL")
+            .bind(("table", Self::TABLE))
+            .await
+            .map_err(|e| Error::QuotesRepository(anyhow!(e)))?
+            .take(0)
+            .map_err(|e| Error::QuotesRepository(anyhow!(e)))?;
+        Ok(count.map_or(0, |c| c.count))
+    }
+
+    /// Reads `limit` quotes starting from `start`, in record-id order so that
+    /// consecutive batches neither skip nor repeat a quote.
+    pub async fn dump_quotes(&self, start: usize, limit: usize) -> Result<Vec<quotes::Quote>> {
+        let entries: Vec<QuoteDBEntry> = self
+            .db
+            .query("SELECT * FROM type::table($table) ORDER BY id LIMIT $limit START $start")
+            .bind(("table", Self::TABLE))
+            .bind(("limit", limit))
+            .bind(("start", start))
+            .await
+            .map_err(|e| Error::QuotesRepository(anyhow!(e)))?
+            .take(0)
+            .map_err(|e| Error::QuotesRepository(anyhow!(e)))?;
+        entries.into_iter().map(quote_from_dbentry).collect()
+    }
 }
 
 #[cfg(test)]
@@ -391,16 +438,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn is_migrated_reads_the_marker() {
+    async fn mark_migrated_sets_the_marker() {
         let db = init_db().await;
         assert!(!db.is_migrated().await.unwrap());
 
-        let rid = surrealdb::RecordId::from_table_key(MIGRATIONS_TABLE, MIGRATION_KEY);
-        let entry = MigrationDBEntry {
-            id: rid.clone(),
-            migrated_at: time::OffsetDateTime::now_utc(),
-        };
-        let _: Option<MigrationDBEntry> = db.db.upsert(rid).content(entry).await.unwrap();
+        db.mark_migrated().await.unwrap();
         assert!(db.is_migrated().await.unwrap());
     }
 }

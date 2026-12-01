@@ -24,7 +24,7 @@ mod admin;
 mod client;
 mod error;
 mod monitor;
-mod persistence;
+pub mod persistence;
 mod quotes;
 mod service;
 mod web;
@@ -39,8 +39,8 @@ pub const NOTIFICATION_TIMEOUT: time::SignedDuration = time::SignedDuration::sec
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct AppConfig {
-    quotes: surreal::DBConnConfig,
-    quotes_new: db::postgres::DBConnConfig,
+    pub repository: surreal::DBConnConfig,
+    pub repository_new: db::postgres::DBConnConfig,
     core_url: ClientUrl,
     treasury_url: ClientUrl,
     ebill_url: ClientUrl,
@@ -57,8 +57,8 @@ pub struct AppController {
 
 pub async fn init_app(cfg: AppConfig) -> (AppController, RoutineHandle) {
     let AppConfig {
-        quotes,
-        quotes_new,
+        repository: quotes,
+        repository_new: quotes_new,
         core_url,
         treasury_url,
         ebill_url,
