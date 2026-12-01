@@ -12,6 +12,7 @@ RUN apt-get update \
 
 WORKDIR /quote-service
 COPY --from=rust-builder /wildcat/target/release/bcr-wdc-quote-service .
+COPY --from=rust-builder /wildcat/target/release/quote-migrate ./migrate
 
 # Expose web server port
 EXPOSE 3338
