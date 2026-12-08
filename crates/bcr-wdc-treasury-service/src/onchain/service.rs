@@ -579,7 +579,7 @@ mod tests {
                 .collect();
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages: blinds,
-            wallet_key: core::generate_random_keypair().public_key().into(),
+            wallet_key: core::generate_random_keypair().public_key(),
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
@@ -613,7 +613,7 @@ mod tests {
                 .collect();
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages: blinds,
-            wallet_key: core::generate_random_keypair().public_key().into(),
+            wallet_key: core::generate_random_keypair().public_key(),
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
@@ -1041,7 +1041,7 @@ mod tests {
         blinded_messages.extend(blinds2);
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages,
-            wallet_key: core::generate_random_keypair().public_key().into(),
+            wallet_key: core::generate_random_keypair().public_key(),
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())

@@ -3,6 +3,7 @@ use std::sync::Arc;
 // ----- extra library imports
 use axum::extract::{Json, Path, State};
 use bcr_common::{
+    cashu,
     core::signature::{deserialize_borsh_msg, schnorr_verify_b64},
     ecash,
     wire::quotes as wire_quotes,
@@ -34,7 +35,7 @@ pub async fn enquire_quote(
     let id = ctrl
         .enquire(
             bill,
-            payload.minting_pubkey,
+            cashu::PublicKey::from(payload.minting_pubkey),
             time::OffsetDateTime::now_utc(),
         )
         .await?;
@@ -56,7 +57,7 @@ fn convert_to_enquire_reply(quote: quotes::Quote) -> wire_quotes::StatusReply {
             keyset_id,
             expiration_date: ttl,
             discounted,
-            wallet_pubkey,
+            wallet_pubkey: *wallet_pubkey,
         },
         quotes::Status::OfferExpired { tstamp, discounted } => {
             wire_quotes::StatusReply::OfferExpired {
@@ -77,7 +78,7 @@ fn convert_to_enquire_reply(quote: quotes::Quote) -> wire_quotes::StatusReply {
         } => wire_quotes::StatusReply::Accepted {
             keyset_id,
             discounted,
-            wallet_pubkey,
+            wallet_pubkey: *wallet_pubkey,
         },
         quotes::Status::MintingEnabled {
             keyset_id,
@@ -87,7 +88,7 @@ fn convert_to_enquire_reply(quote: quotes::Quote) -> wire_quotes::StatusReply {
         } => wire_quotes::StatusReply::MintingEnabled {
             keyset_id,
             discounted,
-            wallet_pubkey,
+            wallet_pubkey: *wallet_pubkey,
             minted_amount: 0,
         },
         quotes::Status::FailedEbillValidation {
@@ -97,7 +98,7 @@ fn convert_to_enquire_reply(quote: quotes::Quote) -> wire_quotes::StatusReply {
         } => wire_quotes::StatusReply::FailedEbillValidation {
             keyset_id,
             discounted,
-            wallet_pubkey,
+            wallet_pubkey: *wallet_pubkey,
         },
     }
 }

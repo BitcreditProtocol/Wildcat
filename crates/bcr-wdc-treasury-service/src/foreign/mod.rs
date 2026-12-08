@@ -178,7 +178,7 @@ pub trait ClowderClient: Send + Sync {
         &self,
         inputs: Vec<wire_keys::ProofFingerprint>,
         hashes: Vec<Sha256Hash>,
-        wallet_pk: cashu::PublicKey,
+        wallet_pk: secp256k1::PublicKey,
         outputs: Vec<cashu::Proof>,
         exchange_digest: Option<[u8; 32]>,
         wallet_signature: Option<secp256k1::schnorr::Signature>,

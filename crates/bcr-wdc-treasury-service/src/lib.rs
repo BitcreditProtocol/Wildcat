@@ -83,8 +83,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         .get_info()
         .await
         .expect("Failed to get clowder info");
-    let my_pk = secp256k1::PublicKey::from_slice(&info.node_id.to_bytes())
-        .expect("secp256k1::PublicKey == cashu::PublicKey");
+    let my_pk = info.node_id;
 
     // onChain
     let config::Onchain {
