@@ -76,8 +76,7 @@ impl AppController {
             .get_info()
             .await
             .expect("Failed to get clowder info");
-        let alpha_id = bitcoin::secp256k1::PublicKey::from_slice(&info.node_id.to_bytes())
-            .expect("secp256k1::PublicKey == cashu::PublicKey");
+        let alpha_id = info.node_id;
         let clowder = clients::ClowderCl {
             nats: clowder_cl,
             rest: clowder_rest,

@@ -751,7 +751,7 @@ pub async fn get_mint_info(
         clowder_change_address,
         clowder_eiou_address,
         network,
-        clowder_node_id: *node_id,
+        clowder_node_id: node_id,
         uptime_timestamp,
         versions,
     };

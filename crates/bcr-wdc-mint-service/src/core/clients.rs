@@ -115,7 +115,7 @@ impl ClowderClient for ClowderCl {
                 .keys
                 .keys()
                 .iter()
-                .map(|(amount, pk)| (amount.to_u64(), *pk))
+                .map(|(amount, pk)| (amount.to_u64(), **pk))
                 .collect(),
             id: keyset.id.into(),
             expiry: keyset.final_expiry.unwrap_or_default(),
@@ -136,7 +136,7 @@ impl ClowderClient for ClowderCl {
             inputs: request.inputs,
             outputs: c_outputs,
             expiry: request.expiry,
-            wallet_key: request.wallet_key.into(),
+            wallet_key: request.wallet_key,
         };
         let response = self.nats.swap_commitment(request).await?;
         Ok((content, response.commitment))

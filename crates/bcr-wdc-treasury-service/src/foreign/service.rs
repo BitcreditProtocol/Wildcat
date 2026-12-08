@@ -47,7 +47,7 @@ impl Service {
         &self,
         inputs: Vec<wire_keys::ProofFingerprint>,
         hashes: Vec<Sha256Hash>,
-        wpk: cashu::PublicKey,
+        wpk: secp256k1::PublicKey,
         wallet_signature: secp256k1::schnorr::Signature,
         now: TStamp,
     ) -> Result<Vec<cashu::Proof>> {
@@ -127,7 +127,7 @@ impl Service {
             let mut secrets = Vec::new();
             for (fp, hash) in fps_hashes {
                 let amount = cashu::Amount::from(fp.amount);
-                let condition = exchange_htlc(hash, locktime, wpk, refund)?;
+                let condition = exchange_htlc(hash, locktime, cashu::PublicKey::from(wpk), refund)?;
                 // Tag the secret so it's verified by the raw-bytes offline verifier.
                 for part in amount
                     .split_targeted(
@@ -396,7 +396,7 @@ fn verify_held_exchange(
         .verify_schnorr(
             &request.wallet_signature,
             &exchange_message(&digest),
-            &request.wallet_pk.x_only_public_key(),
+            &request.wallet_pk.x_only_public_key().0,
         )
         .map_err(|_| Error::InvalidInput(String::from("invalid wallet signature")))?;
     Ok(held)
@@ -771,7 +771,7 @@ mod tests {
             .with(
                 eq(inputs.clone()),
                 eq(hashes.clone()),
-                eq(cashu::PublicKey::from(wallet_kp.public_key())),
+                eq(wallet_kp.public_key()),
                 always(),
                 eq(Some([2u8; 32])),
                 always(),
@@ -804,7 +804,7 @@ mod tests {
             .offline_exchange(
                 inputs,
                 hashes.clone(),
-                wallet_pk,
+                *wallet_pk,
                 secp256k1::global::SECP256K1
                     .sign_schnorr(&secp256k1::Message::from_digest([2u8; 32]), &wallet_kp),
                 now,
@@ -855,7 +855,7 @@ mod tests {
         let request = OfflineExchangeRequest {
             fingerprints: inputs.clone(),
             hashes: hashes.clone(),
-            wallet_pk,
+            wallet_pk: *wallet_pk,
             wallet_signature: secp256k1::global::SECP256K1
                 .sign_schnorr(&exchange_message(&digest), &wallet_kp),
         };
@@ -962,7 +962,7 @@ mod tests {
         assert!(matches!(expired, Err(Error::InvalidInput(_))));
         let other_kp = core::generate_random_keypair();
         let other = OfflineExchangeRequest {
-            wallet_pk: cashu::PublicKey::from(other_kp.public_key()),
+            wallet_pk: other_kp.public_key(),
             wallet_signature: secp256k1::global::SECP256K1
                 .sign_schnorr(&exchange_message(&digest), &other_kp),
             ..request.clone()
@@ -1054,7 +1054,7 @@ mod tests {
         };
         let now = time::OffsetDateTime::now_utc();
         let exchange =
-            || srvc.offline_exchange(inputs.clone(), hashes.clone(), wallet_pk, signature, now);
+            || srvc.offline_exchange(inputs.clone(), hashes.clone(), *wallet_pk, signature, now);
 
         let first = exchange().await.unwrap();
         let retry = exchange().await.unwrap();

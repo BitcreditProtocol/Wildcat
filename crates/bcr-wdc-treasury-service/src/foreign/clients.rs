@@ -85,9 +85,7 @@ impl foreign::ClowderClient for ClowderCl {
     }
 
     async fn get_myself_pk(&self) -> Result<secp256k1::PublicKey> {
-        let my_cashu_pk = self.rest.get_info().await?.node_id;
-        let my_id = secp256k1::PublicKey::from_slice(&my_cashu_pk.to_bytes())
-            .expect("secp256k1::PublicKey == cashu::PublicKey");
+        let my_id = self.rest.get_info().await?.node_id;
         Ok(my_id)
     }
 
@@ -117,7 +115,7 @@ impl foreign::ClowderClient for ClowderCl {
             ..
         } = self.rest.get_substitute(&origin_id).await?;
         let myself = self.rest.get_info().await?.node_id;
-        if substitute_id != *myself {
+        if substitute_id != myself {
             return Err(Error::InvalidInput(String::from(
                 "currently not a substitute",
             )));
@@ -221,7 +219,7 @@ impl foreign::ClowderClient for ClowderCl {
         &self,
         fingerprints: Vec<wire_keys::ProofFingerprint>,
         hashes: Vec<Sha256Hash>,
-        wallet_pk: cashu::PublicKey,
+        wallet_pk: secp256k1::PublicKey,
         proofs: Vec<cashu::Proof>,
         exchange_digest: Option<[u8; 32]>,
         wallet_signature: Option<secp256k1::schnorr::Signature>,
