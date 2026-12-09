@@ -115,10 +115,9 @@ async fn swap_p2pk() {
         .map(|(blinded_message, _, _)| {
             let mint_secret = mint_keyset
                 .keys
-                .get(&blinded_message.amount)
-                .unwrap()
-                .secret_key
-                .clone();
+                .get(&blinded_message.amount.to_u64())
+                .map(|sk| cashu::SecretKey::from(*sk))
+                .unwrap();
             let c = sign_message(&mint_secret, &blinded_message.blinded_secret).unwrap();
             cashu::nuts::BlindSignature {
                 amount: blinded_message.amount,
@@ -134,7 +133,7 @@ async fn swap_p2pk() {
         .map(|(_, secret, _)| secret.clone())
         .collect::<Vec<_>>();
 
-    let mint_keys = cashu::Keys::from(mint_keyset.keys.clone());
+    let mint_keys = cashu::KeySet::from(ecash::KeySet::from(mint_keyset.clone())).keys;
     let mut correct_proofs =
         construct_proofs(signatures.clone(), rs.clone(), secrets.clone(), &mint_keys).unwrap();
     for p in correct_proofs.iter_mut() {

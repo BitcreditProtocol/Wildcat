@@ -12,7 +12,10 @@ use bcr_common::{
     ecash,
 };
 use bcr_wdc_utils::{keys as keys_utils, surreal};
-use bitcoin::{bip32::DerivationPath, secp256k1::schnorr};
+use bitcoin::{
+    bip32::DerivationPath,
+    secp256k1::{self, schnorr},
+};
 use surrealdb::{
     engine::any::Any, error::Db as SurrealDBError, Error as SurrealError, RecordId,
     Result as SurrealResult, Surreal,
@@ -445,6 +448,7 @@ fn convert_to_keysdbentry(entry: keys_utils::MintKeysEntry, table: &str) -> Keys
     while let Some((amount, keypair)) = keys.pop_last() {
         // surrealDB does not accept map with keys of type anything but Strings
         // so we need to serialize the keys to strings...
+        let keypair = MintKeyPair::from_secret_key(cashu::SecretKey::from(keypair));
         serialized_keys.insert(amount.to_string(), keypair);
     }
     KeysDBEntry {
@@ -457,11 +461,11 @@ impl std::convert::From<KeysDBEntry> for keys_utils::MintKeysEntry {
     fn from(dbk: KeysDBEntry) -> Self {
         let KeysDBEntry { info, keys, id: _ } = dbk;
         let info = ecash::MintKeySetInfo::from(info);
-        let mut keysmap: BTreeMap<cashu::Amount, MintKeyPair> = BTreeMap::default();
+        let mut keysmap: BTreeMap<u64, secp256k1::SecretKey> = BTreeMap::default();
         for (val, keypair) in keys.into_iter() {
             // ... and parse them back to the original type
             let uval = val.parse::<u64>().expect("Failed to parse amount");
-            keysmap.insert(cashu::Amount::from(uval), keypair);
+            keysmap.insert(uval, *keypair.secret_key);
         }
         Self {
             id: info.id,
@@ -473,7 +477,7 @@ impl std::convert::From<KeysDBEntry> for keys_utils::MintKeysEntry {
             amounts: info.amounts,
             input_fee_ppk: info.input_fee_ppk,
             final_expiry: info.final_expiry,
-            keys: cashu::nut01::MintKeys::new(keysmap),
+            keys: keysmap,
         }
     }
 }

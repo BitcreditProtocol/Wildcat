@@ -58,14 +58,7 @@ pub async fn lookup_keys_v1(
     Path(kid): Path<cashu::Id>,
 ) -> Result<Json<cashu::KeysResponse>> {
     let mint_keyset = ctrl.keys(kid).await?;
-    let c_keyset = cashu::KeySet {
-        active: None,
-        keys: cashu::Keys::from(mint_keyset.keys),
-        final_expiry: mint_keyset.final_expiry,
-        unit: mint_keyset.unit.into(),
-        id: mint_keyset.id.into(),
-        input_fee_ppk: mint_keyset.input_fee_ppk,
-    };
+    let c_keyset = cashu::KeySet::from(ecash::KeySet::from(mint_keyset));
     let response = cashu::KeysResponse {
         keysets: vec![c_keyset],
     };
@@ -78,14 +71,7 @@ pub async fn lookup_keys_v2(
     Path(kid): Path<cashu::Id>,
 ) -> Result<Json<ecash::KeySet>> {
     let mint_keyset = ctrl.keys(kid).await?;
-    let keyset = ecash::KeySet {
-        active: None,
-        keys: cashu::Keys::from(mint_keyset.keys),
-        final_expiry: mint_keyset.final_expiry,
-        unit: mint_keyset.unit,
-        id: mint_keyset.id,
-        input_fee_ppk: mint_keyset.input_fee_ppk,
-    };
+    let keyset = ecash::KeySet::from(mint_keyset);
     Ok(Json(keyset))
 }
 /// --------------------------- Restore signatures

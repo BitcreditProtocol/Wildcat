@@ -604,8 +604,8 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bcr-common"
-version = "0.13.0-rc1"
-source = "git+https://github.com/BitcreditProtocol/bcr-common.git?rev=569e2ff#569e2ff6de2908e7587389719f073db8965cb851"
+version = "0.14.0"
+source = "git+https://github.com/BitcreditProtocol/bcr-common.git?rev=58b6177#58b6177306bce69f231238d1dd7565f8256e291f"
 dependencies = [
  "async-nats",
  "bip39 3.0.0",
