@@ -1,8 +1,8 @@
 // ----- standard library imports
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 // ----- extra library imports
 use bcr_common::{cashu, ecash};
-use bitcoin::bip32 as btc32;
+use bitcoin::{bip32 as btc32, secp256k1 as secp};
 // ----- local imports
 
 // ----- end imports
@@ -23,7 +23,7 @@ pub struct MintKeysEntry {
     pub amounts: Vec<u64>,
     pub input_fee_ppk: u64,
     pub final_expiry: Option<u64>,
-    pub keys: cashu::nut01::MintKeys,
+    pub keys: BTreeMap<u64, secp::SecretKey>,
 }
 
 impl From<MintKeysEntry> for ecash::MintKeySet {

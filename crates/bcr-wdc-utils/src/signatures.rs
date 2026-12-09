@@ -183,7 +183,7 @@ pub mod test_utils {
                 return false;
             }
 
-            let keypair = keyset.keys.get(&sig.amount);
+            let keypair = keyset.keys.get(&sig.amount.to_u64());
             if keypair.is_none() {
                 return false;
             }

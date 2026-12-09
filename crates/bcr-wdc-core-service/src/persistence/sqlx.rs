@@ -63,7 +63,7 @@ fn keyset_to_row(entry: keys_utils::MintKeysEntry) -> Result<KeysetRow> {
     let jsonable_keys = entry
         .keys
         .iter()
-        .map(|(k, v)| (k.to_string(), *v.secret_key))
+        .map(|(k, v)| (k.to_string(), *v))
         .collect::<HashMap<String, secp::SecretKey>>();
     let blob = KeysetBlob::V1(KeysetBlobV1 {
         valid_from: entry.valid_from,
@@ -96,11 +96,10 @@ fn keyset_from_row(row: KeysetRow) -> Result<keys_utils::MintKeysEntry> {
         .keys
         .into_iter()
         .map(|(k, v)| {
-            let key = cashu::Amount::from_str(&k).expect("parsable amount");
-            let pair = cashu::nut01::MintKeyPair::from_secret_key(cashu::SecretKey::from(v));
-            Ok((key, pair))
+            let key = u64::from_str(&k).map_err(|e| Error::KeysRepository(anyhow!(e)))?;
+            Ok((key, v))
         })
-        .collect::<Result<BTreeMap<cashu::Amount, cashu::nut01::MintKeyPair>>>()?;
+        .collect::<Result<BTreeMap<u64, secp::SecretKey>>>()?;
     let entry = keys_utils::MintKeysEntry {
         id: kid,
         unit,
@@ -111,7 +110,7 @@ fn keyset_from_row(row: KeysetRow) -> Result<keys_utils::MintKeysEntry> {
         amounts: blob.amounts,
         input_fee_ppk: blob.input_fee_ppk,
         final_expiry,
-        keys: cashu::nut01::MintKeys::new(keys),
+        keys,
     };
     Ok(entry)
 }
