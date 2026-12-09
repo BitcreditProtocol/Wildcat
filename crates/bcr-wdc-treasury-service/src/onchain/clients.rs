@@ -145,10 +145,11 @@ impl ClowderClient for ClowderCl {
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
     ) -> Result<bitcoin::Amount> {
         let response = self
             .rest
-            .verify_mint_payment(qid, kid, self.min_confirmations)
+            .verify_mint_payment(qid, kid, self.min_confirmations, payment_amount)
             .await?;
         Ok(response.amount)
     }

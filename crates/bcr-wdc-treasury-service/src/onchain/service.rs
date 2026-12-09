@@ -80,8 +80,14 @@ impl Service {
             .iter()
             .fold(cashu::Amount::ZERO, |total, b| total + b.amount);
         let blinds_amount = bitcoin::Amount::from_sat(blinds_camount.into());
-        if blinds_amount < self.min_mint_threshold {
+        let target = request.amount.unwrap_or(blinds_amount);
+        if target < self.min_mint_threshold {
             return Err(Error::InvalidInput(String::from("mint amount too low")));
+        }
+        if target > blinds_amount {
+            return Err(Error::InvalidInput(String::from(
+                "mint amount exceeds the blinded messages",
+            )));
         }
         let kid = self.wdc.get_active_keyset().await?;
         let same_kid = request.blinded_messages.iter().all(|b| b.keyset_id == kid);
@@ -96,7 +102,7 @@ impl Service {
         let body = wire_mint::OnchainMintQuoteResponseBodyV1 {
             quote: qid,
             address: address.to_string(),
-            payment_amount: bitcoin::Amount::from_sat(blinds_camount.into()),
+            payment_amount: target,
             blinded_messages: request.blinded_messages.clone(),
             expiry: expiry.unix_timestamp().max(0) as u64,
             wallet_key: request.wallet_key,
@@ -106,7 +112,7 @@ impl Service {
         let mintop = MintOperation {
             qid,
             kid,
-            target: blinds_amount,
+            target,
             recipient: address.as_unchecked().clone(),
             expiry,
             status: MintStatus::Pending {
@@ -580,11 +586,79 @@ mod tests {
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages: blinds,
             wallet_key: core::generate_random_keypair().public_key(),
+            amount: None,
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_onchain_mintop_named_amount_is_the_payment_amount() {
+        let mut wdc = MockWildcatClient::new();
+        let mut repo = MockRepository::new();
+        let mut clowder = MockClowderClient::new();
+        let (info, keyset) = core_tests::generate_random_ecash_keyset();
+        let named = bitcoin::Amount::from_sat(5);
+        wdc.expect_get_active_keyset()
+            .times(1)
+            .returning(move || Ok(info.id.into()));
+        clowder
+            .expect_request_onchain_mint_address()
+            .times(1)
+            .returning(|_, _| {
+                Ok(
+                    bitcoin::Address::from_str("1BwBExCU5qfkt1G7rqX8zDkKhhGe2p9Fdb")
+                        .unwrap()
+                        .assume_checked(),
+                )
+            });
+        repo.expect_store_mintop()
+            .withf(move |op| op.target == named)
+            .times(1)
+            .returning(|_| Ok(()));
+        clowder
+            .expect_sign_onchain_mint_response()
+            .withf(move |body| body.payment_amount == named)
+            .times(1)
+            .returning(|_| {
+                let signature =
+                    bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap();
+                Ok((String::new(), signature))
+            });
+        let service = Service {
+            wdc: Arc::new(wdc),
+            repo: Arc::new(repo),
+            clowder_cl: Arc::new(clowder),
+            melt_quote_expiry: time::Duration::seconds(3600),
+            mint_quote_expiry: time::Duration::seconds(3600),
+            min_mint_threshold: bitcoin::Amount::ZERO,
+            melt_fee_ppk: 10,
+            min_feerate_sat_per_vb: 1.0,
+            alpha_id: core::generate_random_keypair().public_key(),
+            melts_in_flight: Default::default(),
+        };
+        let blinds: Vec<_> =
+            signatures_test::generate_blinds(keyset.id.into(), &[Amount::from(8_u64)])
+                .into_iter()
+                .map(|b| b.0)
+                .map(cashu::BlindedMessage::from)
+                .collect();
+        let mut request = wire_mint::OnchainMintQuoteRequest {
+            blinded_messages: blinds,
+            wallet_key: core::generate_random_keypair().public_key(),
+            amount: Some(named),
+        };
+        service
+            .create_onchain_mint_quote(request.clone(), time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        request.amount = Some(bitcoin::Amount::from_sat(9));
+        service
+            .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
@@ -614,6 +688,7 @@ mod tests {
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages: blinds,
             wallet_key: core::generate_random_keypair().public_key(),
+            amount: None,
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
@@ -1042,6 +1117,7 @@ mod tests {
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages,
             wallet_key: core::generate_random_keypair().public_key(),
+            amount: None,
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())

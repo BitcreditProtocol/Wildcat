@@ -60,6 +60,7 @@ pub trait ClowderClient: Send + Sync {
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
     ) -> Result<bitcoin::Amount>;
     async fn mint_onchain(
         &self,
