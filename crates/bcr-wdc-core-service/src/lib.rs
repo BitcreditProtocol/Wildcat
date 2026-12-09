@@ -398,10 +398,9 @@ mod tests {
             .map(|(blinded_message, _, _)| {
                 let mint_secret = mint_keyset
                     .keys
-                    .get(&blinded_message.amount)
-                    .unwrap()
-                    .secret_key
-                    .clone();
+                    .get(&blinded_message.amount.to_u64())
+                    .map(|sk| cashu::SecretKey::from(*sk))
+                    .unwrap();
                 let c = cashu::dhke::sign_message(&mint_secret, &blinded_message.blinded_secret)
                     .unwrap();
                 cashu::nuts::BlindSignature {
@@ -418,7 +417,7 @@ mod tests {
             .map(|(_, secret, _)| secret.clone())
             .collect::<Vec<_>>();
 
-        let mint_keys = cashu::Keys::from(mint_keyset.keys.clone());
+        let mint_keys = cashu::KeySet::from(ecash::KeySet::from(mint_keyset.clone())).keys;
         let mut c_proofs = cashu::dhke::construct_proofs(
             signatures.clone(),
             rs.clone(),

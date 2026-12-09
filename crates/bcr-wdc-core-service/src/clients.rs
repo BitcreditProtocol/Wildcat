@@ -110,12 +110,7 @@ impl ClowderClient for ClowderCl {
             unit: keyset.unit.into(),
         };
         let response = wire_clowder::KeysetCreationResponse {
-            public_keys: keyset
-                .keys
-                .keys()
-                .iter()
-                .map(|(amount, pk)| (amount.to_u64(), **pk))
-                .collect(),
+            public_keys: keyset.keys.clone(),
             id: keyset.id.into(),
             expiry: keyset.final_expiry.unwrap_or_default(),
             unit: keyset.unit.into(),

@@ -469,9 +469,9 @@ async fn try_offline_htlc_swap(
     let keys = clowder.get_keyset(&mint_id, &proof.keyset_id).await?;
     let key = keys
         .keys
-        .get(&proof.amount)
+        .get(&proof.amount.to_u64())
         .ok_or(Error::Internal(String::from("key amount not found")))?;
-    proof.verify_dleq(*key)?;
+    proof.verify_dleq(cashu::PublicKey::from(*key))?;
     repo.remove_fps(&[cashu::PublicKey::from(fp.y)]).await?;
     repo.store_proofs(mint_id, vec![proof]).await?;
     // Backed now, so no longer the reclaim routine's to burn.

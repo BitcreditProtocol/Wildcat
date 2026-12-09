@@ -2,7 +2,7 @@
 // ----- extra library imports
 use bcr_common::{
     cashu::{self, nut02::KeySetVersion},
-    cdk_common, ecash,
+    ecash,
 };
 use bcr_wdc_utils::keys as keys_utils;
 use bitcoin::{
@@ -88,16 +88,16 @@ impl KeysFactory {
             expire_tstamp,
             keyset.id
         );
-        let cdk_common::MintKeySet {
+        let ecash::MintKeySet {
             id,
             unit,
             keys,
             input_fee_ppk,
             final_expiry,
-        } = keyset;
+        } = ecash::MintKeySet::try_from(keyset).expect("sat converts without errors");
         keys_utils::MintKeysEntry {
-            id: id.into(),
-            unit: unit.try_into().expect("sat converts without errors"),
+            id,
+            unit,
             active: true,
             valid_from: now.unix_timestamp().max(0) as u64,
             derivation_path: path,
