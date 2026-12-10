@@ -3,7 +3,10 @@
 use axum::http::StatusCode;
 use bcr_common::{
     cashu::{self, nut00 as cdk00, nut02 as cdk02, nut12 as cdk12},
-    client::admin::core::{BRError, RNFError},
+    client::admin::{
+        core::{BRError, RNFError},
+        treasury::SUError,
+    },
     core::signature,
 };
 use bcr_wdc_utils::signatures as signatures_utils;
@@ -55,6 +58,8 @@ pub enum Error {
     Attestation(#[from] bcr_common::wire::attestation::AttestationError),
     #[error("AttestationVerify: {0}")]
     AttestationVerify(#[from] bcr_wdc_utils::attestation::VerifyError),
+    #[error("bitcoin::address: {0}")]
+    BtcParse(#[from] bitcoin::address::ParseError),
     // domain errors
     #[error("invalid inputs {0}")]
     InvalidInput(BRError),
@@ -72,6 +77,9 @@ pub enum Error {
     Internal(String),
     #[error("service temporarily unavailable, retry later")]
     ServiceUnavailable,
+    /// unavailable with a reason the wallet can read, as treasury-service reports it
+    #[error("Unavailable: {0}")]
+    Unavailable(SUError),
 }
 
 impl axum::response::IntoResponse for Error {
@@ -168,6 +176,11 @@ impl axum::response::IntoResponse for Error {
                     (StatusCode::INTERNAL_SERVER_ERROR, String::new())
                 }
             },
+            Error::BtcParse(e) => {
+                let v = BRError::Generic(e.to_string());
+                let j = serde_json::to_string(&v).unwrap_or_default();
+                (StatusCode::BAD_REQUEST, j)
+            }
             Error::InvalidInput(brerror) => {
                 let v = serde_json::to_string(&brerror).unwrap_or(brerror.to_string());
                 (StatusCode::BAD_REQUEST, v)
@@ -190,6 +203,10 @@ impl axum::response::IntoResponse for Error {
 
             Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
             Error::ServiceUnavailable => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+            Error::Unavailable(suerror) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::to_string(&suerror).unwrap_or_default(),
+            ),
         };
 
         response.into_response()

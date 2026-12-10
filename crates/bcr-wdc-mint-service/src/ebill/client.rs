@@ -172,10 +172,6 @@ impl ebill::WildcatClient for WildcatCl {
         Ok(())
     }
 
-    async fn recover(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
-        self.core.recover(&proofs).await
-    }
-
     async fn prepare_request_to_pay(
         &self,
         bid: core::BillId,

@@ -4,7 +4,7 @@ use std::sync::{atomic::AtomicU64, Arc};
 // ----- extra library imports
 use axum::{
     extract::FromRef,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use bcr_common::cashu;
@@ -13,17 +13,18 @@ use bcr_common::client::{
     admin::{core as core_ep, treasury as treasury_ep},
     ebill::Client as EbillClient,
 };
-use bcr_wdc_utils::nut19;
+use bcr_wdc_utils::{nut19, routine::RoutineHandle};
 // ----- local modules
 mod admin;
 pub mod config;
 pub mod core;
 pub mod ebill;
 pub mod error;
+pub mod onchain;
 pub mod persistence;
 pub mod vault;
 mod web;
-// remaining treasury modules land here: onchain, foreign
+// remaining treasury modules land here: foreign
 // local imports
 use crate::{
     core::{clients, factory, service},
@@ -44,100 +45,139 @@ pub struct AppController {
     pub clowder: Arc<ClowderClient>,
     pub ebill: Arc<ebill::Service>,
     pub ebill_cl: Arc<EbillClient>,
+    pub onchain: Arc<onchain::Service>,
+    pub onchain_clowder: Arc<dyn onchain::ClowderClient>,
     pub cache: Arc<dyn nut19::Cache>,
 }
 
-impl AppController {
-    pub async fn new(seed: &[u8], cfg: config::App) -> Self {
-        let config::App {
-            repository,
-            clowder_url,
-            clowder_nkey_seed,
-            clowder_rest_url,
-            starting_derivation_path,
-            max_expiry_sec,
-            minimum_keyset_fees_ppk,
-            cache_expiry_sec,
-            settle_window_sec,
-            ebill: ebill_cfg,
-            ebill_url,
-        } = cfg;
-        assert!(
-            repository.max_connections > 0,
-            "Repository must allow at least one connection"
-        );
-        // the single pool shared by every mint repository, so `max_connections`
-        // caps the whole service rather than each repository
-        let pool = bcr_wdc_utils::db::postgres::connect(&repository)
+pub async fn init_app(seed: &[u8], cfg: config::App) -> (AppController, Vec<RoutineHandle>) {
+    let config::App {
+        repository,
+        clowder_url,
+        clowder_nkey_seed,
+        clowder_rest_url,
+        starting_derivation_path,
+        max_expiry_sec,
+        minimum_keyset_fees_ppk,
+        cache_expiry_sec,
+        settle_window_sec,
+        ebill: ebill_cfg,
+        ebill_url,
+        onchain: onchain_cfg,
+    } = cfg;
+    assert!(
+        repository.max_connections > 0,
+        "Repository must allow at least one connection"
+    );
+    // the single pool shared by every mint repository, so `max_connections`
+    // caps the whole service rather than each repository
+    let pool = bcr_wdc_utils::db::postgres::connect(&repository)
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    let repository: Arc<dyn Repository> =
+        Arc::new(persistence::sqlx::Repository::from_pool(pool.clone()));
+    let keygen = factory::KeysFactory::new(seed, starting_derivation_path);
+    let clowder_cl =
+        client::clowder::ClowderNatsClient::new(clowder_url, clowder_nkey_seed.as_deref())
             .await
-            .expect("Failed to connect to PostgreSQL");
-        let repository: Arc<dyn Repository> =
-            Arc::new(persistence::sqlx::Repository::from_pool(pool.clone()));
-        let keygen = factory::KeysFactory::new(seed, starting_derivation_path);
-        let clowder_cl =
-            client::clowder::ClowderNatsClient::new(clowder_url, clowder_nkey_seed.as_deref())
-                .await
-                .expect("Failed to create clowder client");
-        let clowder_cl = Arc::new(clowder_cl);
-        let clowder_rest = bcr_common::client::admin::clowder::Client::new(clowder_rest_url);
-        let info = clowder_rest
-            .get_info()
-            .await
-            .expect("Failed to get clowder info");
-        let alpha_id = info.node_id;
-        let mint_url = clowder_rest
-            .get_mint_url(&alpha_id)
-            .await
-            .expect("Failed to get mint url");
-        let my_url = cashu::MintUrl::from_str(mint_url.mint_url.as_str())
-            .expect("cashu::MintUrl == reqwest::Url");
-        let mint_id = bcr_common::core::NodeId::new(alpha_id, info.network);
-        let clowder = Arc::new(clowder_rest.clone());
-        let ebill_clowder = ebill::ClwdrCl {
-            rest: Arc::new(clowder_rest.clone()),
-            nats: clowder_cl.clone(),
-        };
-        let clowder_core = clients::ClowderCl {
-            nats: clowder_cl,
-            rest: clowder_rest,
-        };
-        let max_expiry = time::Duration::seconds(max_expiry_sec as i64);
-        let settle_window_tout =
-            time::OffsetDateTime::now_utc() + time::Duration::seconds(settle_window_sec as i64);
-        let service = service::Service {
-            repository: repository.clone(),
-            clowder: Box::new(clowder_core),
-            keygen,
-            min_keyset_fees_ppk: AtomicU64::new(minimum_keyset_fees_ppk),
-            max_expiry,
-            alpha_id,
-            settle_window_deadline: settle_window_tout,
-        };
-        let vault = vault::Service {
-            repo: Box::new(persistence::sqlx::DBVault::from_pool(pool.clone())),
-            my_url,
-            mint_id,
-            mergelock: Default::default(),
-        };
-        let config::Ebill { multiplier } = ebill_cfg;
-        assert!(multiplier > 0, "Multiplier must be greater than zero");
-        let ebill = ebill::Service {
-            repo: Box::new(persistence::sqlx::DBEbill::from_pool(pool)),
-            clowdercl: Box::new(ebill_clowder),
-            multiplier,
-        };
-        let ebill_cl = EbillClient::new(ebill_url);
-        let cache_expiry = time::Duration::seconds(cache_expiry_sec as i64);
-        let cache = Arc::new(nut19::InMemoryMap::new(cache_expiry));
-        Self {
-            service: Arc::new(service),
-            clowder,
-            vault: Arc::new(vault),
-            ebill: Arc::new(ebill),
-            ebill_cl: Arc::new(ebill_cl),
-            cache,
-        }
-    }
+            .expect("Failed to create clowder client");
+    let clowder_cl = Arc::new(clowder_cl);
+    let clowder_rest = bcr_common::client::admin::clowder::Client::new(clowder_rest_url);
+    let info = clowder_rest
+        .get_info()
+        .await
+        .expect("Failed to get clowder info");
+    let alpha_id = info.node_id;
+    let mint_url = clowder_rest
+        .get_mint_url(&alpha_id)
+        .await
+        .expect("Failed to get mint url");
+    let my_url = cashu::MintUrl::from_str(mint_url.mint_url.as_str())
+        .expect("cashu::MintUrl == reqwest::Url");
+    let mint_id = bcr_common::core::NodeId::new(alpha_id, info.network);
+    let clowder = Arc::new(clowder_rest.clone());
+    let ebill_clowder = ebill::ClwdrCl {
+        rest: Arc::new(clowder_rest.clone()),
+        nats: clowder_cl.clone(),
+    };
+    let config::Onchain {
+        monitor_interval_sec,
+        melt_quote_expiry_seconds,
+        mint_quote_expiry_seconds,
+        min_confirmations,
+        melt_fee_ppk,
+        min_mint_threshold,
+        min_feerate_sat_per_vb,
+    } = onchain_cfg;
+    let onchain_clowder: Arc<dyn onchain::ClowderClient> = Arc::new(onchain::ClowderCl {
+        rest: Arc::new(clowder_rest.clone()),
+        nats: clowder_cl.clone(),
+        min_confirmations,
+    });
+    let clowder_core = clients::ClowderCl {
+        nats: clowder_cl,
+        rest: clowder_rest,
+    };
+    let max_expiry = time::Duration::seconds(max_expiry_sec as i64);
+    let settle_window_tout =
+        time::OffsetDateTime::now_utc() + time::Duration::seconds(settle_window_sec as i64);
+    let service = service::Service {
+        repository: repository.clone(),
+        clowder: Box::new(clowder_core),
+        keygen,
+        min_keyset_fees_ppk: AtomicU64::new(minimum_keyset_fees_ppk),
+        max_expiry,
+        alpha_id,
+        settle_window_deadline: settle_window_tout,
+    };
+    let service = Arc::new(service);
+    let onchain = onchain::Service {
+        melt_quote_expiry: time::Duration::seconds(melt_quote_expiry_seconds as i64),
+        mint_quote_expiry: time::Duration::seconds(mint_quote_expiry_seconds as i64),
+        repo: Arc::new(persistence::sqlx::DBOnChain::from_pool(pool.clone())),
+        min_mint_threshold,
+        melt_fee_ppk,
+        min_feerate_sat_per_vb,
+        alpha_id,
+        melts_in_flight: Default::default(),
+    };
+    let onchain = Arc::new(onchain);
+    let vault = vault::Service {
+        repo: Box::new(persistence::sqlx::DBVault::from_pool(pool.clone())),
+        my_url,
+        mint_id,
+        mergelock: Default::default(),
+    };
+    let config::Ebill { multiplier } = ebill_cfg;
+    assert!(multiplier > 0, "Multiplier must be greater than zero");
+    let ebill = ebill::Service {
+        repo: Box::new(persistence::sqlx::DBEbill::from_pool(pool)),
+        clowdercl: Box::new(ebill_clowder),
+        multiplier,
+    };
+    let ebill_cl = EbillClient::new(ebill_url);
+    let cache_expiry = time::Duration::seconds(cache_expiry_sec as i64);
+    let cache = Arc::new(nut19::InMemoryMap::new(cache_expiry));
+    let monitor_interval = std::time::Duration::from_secs(monitor_interval_sec as u64);
+    let routines = vec![RoutineHandle::new(
+        onchain::MintOpMonitor {
+            srvc: onchain.clone(),
+            core: service.clone(),
+            clowder: onchain_clowder.clone(),
+        },
+        monitor_interval,
+    )];
+    let ctrl = AppController {
+        service,
+        clowder,
+        vault: Arc::new(vault),
+        ebill: Arc::new(ebill),
+        ebill_cl: Arc::new(ebill_cl),
+        onchain,
+        onchain_clowder,
+        cache,
+    };
+    (ctrl, routines)
 }
 
 pub fn routes<Cntrlr>(ctrl: Cntrlr) -> Router
@@ -148,6 +188,8 @@ where
     Arc<ClowderClient>: FromRef<Cntrlr>,
     Arc<ebill::Service>: FromRef<Cntrlr>,
     Arc<EbillClient>: FromRef<Cntrlr>,
+    Arc<onchain::Service>: FromRef<Cntrlr>,
+    Arc<dyn onchain::ClowderClient>: FromRef<Cntrlr>,
     Arc<dyn nut19::Cache>: FromRef<Cntrlr>,
 {
     let web = Router::new()
@@ -164,11 +206,34 @@ where
             post(web::signed_commit_to_swap),
         )
         .route(core_ep::web_ep::CHECK_STATE_V1, post(web::check_state))
-        .route(treasury_ep::web_ep::EBILLMINT_V1, post(web::mint_ebill));
+        .route(treasury_ep::web_ep::EBILLMINT_V1, post(web::mint_ebill))
+        .route(
+            treasury_ep::web_ep::MELTQUOTE_ONCHAIN_V1,
+            post(web::melt_quote_onchain),
+        )
+        .route(
+            treasury_ep::web_ep::MELT_ONCHAIN_V1,
+            post(web::melt_onchain),
+        )
+        .route(
+            treasury_ep::web_ep::MELT_ONCHAIN_ESTIMATE_V1,
+            post(web::melt_onchain_estimate),
+        )
+        .route(
+            treasury_ep::web_ep::MELT_ONCHAIN_CONFIG_V1,
+            get(web::melt_onchain_config),
+        )
+        .route(
+            treasury_ep::web_ep::MINTQUOTE_ONCHAIN_V1,
+            post(web::mint_quote_onchain),
+        )
+        .route(
+            treasury_ep::web_ep::MINT_ONCHAIN_V1,
+            post(web::mint_onchain),
+        );
     // separate admin as it will likely have different auth requirements
     let admin = Router::new()
         .route(core_ep::admin_ep::NEW_KEYSET, post(admin::new_keyset))
-        .route(core_ep::admin_ep::RECOVER, post(admin::recover_tokens))
         .route(
             treasury_ep::admin_ep::FEES_TOKEN,
             get(admin::generate_fees_token),
@@ -188,6 +253,14 @@ where
         .route(
             treasury_ep::admin_ep::EBILL_MINTOP_STATUS,
             get(admin::ebill_mintop_status),
+        )
+        .route(
+            treasury_ep::admin_ep::DENIED_MELTOPS,
+            get(admin::list_denied_meltops),
+        )
+        .route(
+            treasury_ep::admin_ep::DENIED_MELTOP,
+            delete(admin::delete_denied_meltop),
         );
     Router::new().merge(web).merge(admin).with_state(ctrl)
 }
@@ -233,6 +306,16 @@ pub mod test_utils {
         };
         let ebill_cl =
             EbillClient::new(client::Url::parse("http://localhost:3339").expect("ebill url"));
+        let onchain = onchain::Service {
+            melt_quote_expiry: time::Duration::seconds(3600),
+            mint_quote_expiry: time::Duration::seconds(3600),
+            repo: Arc::new(persistence::inmemory::OnChainMap::default()),
+            min_mint_threshold: bitcoin::Amount::ZERO,
+            melt_fee_ppk: 0,
+            min_feerate_sat_per_vb: 0.1,
+            alpha_id: mint_kp().public_key(),
+            melts_in_flight: Default::default(),
+        };
         AppController {
             service: Arc::new(service),
             // never contacted: the test vault never merges
@@ -242,6 +325,8 @@ pub mod test_utils {
             vault: Arc::new(vault),
             ebill: Arc::new(ebill),
             ebill_cl: Arc::new(ebill_cl),
+            onchain: Arc::new(onchain),
+            onchain_clowder: Arc::new(onchain::DummyClowderClient),
             cache: Arc::new(nut19::Dummy),
         }
     }

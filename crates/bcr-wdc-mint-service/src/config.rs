@@ -21,6 +21,23 @@ pub struct App {
     pub settle_window_sec: u64,
     pub ebill: Ebill,
     pub ebill_url: client::Url,
+    pub onchain: Onchain,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Onchain {
+    pub monitor_interval_sec: u32,
+    pub melt_quote_expiry_seconds: u32,
+    pub mint_quote_expiry_seconds: u32,
+    pub min_confirmations: u32,
+    pub melt_fee_ppk: u64,
+    pub min_mint_threshold: bitcoin::Amount,
+    #[serde(default = "default_min_feerate_sat_per_vb")]
+    pub min_feerate_sat_per_vb: f64,
+}
+
+fn default_min_feerate_sat_per_vb() -> f64 {
+    0.1
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]

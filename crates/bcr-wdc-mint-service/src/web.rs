@@ -6,11 +6,11 @@ use bcr_common::{
     cashu,
     client::ebill::Client as EbillClient,
     ecash,
-    wire::{keys as wire_keys, mint as wire_mint, swap as wire_swap},
+    wire::{keys as wire_keys, melt as wire_melt, mint as wire_mint, swap as wire_swap},
 };
 use bcr_wdc_utils::nut19;
 // ----- local imports
-use crate::{core, ebill, error::Result, vault};
+use crate::{core, ebill, error::Result, onchain, vault};
 
 // ----- end imports
 
@@ -220,5 +220,103 @@ pub async fn mint_ebill(
     let response = ctrl.mint(&wdc_cl, request).await?;
     let blob = nut19::ebill::mint::response_to_blob(&response);
     cache.store_and_clean(key, blob, now).await;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, clowder, core_srvc, cache))]
+pub async fn melt_quote_onchain(
+    State(ctrl): State<Arc<onchain::Service>>,
+    State(clowder): State<Arc<dyn onchain::ClowderClient>>,
+    State(core_srvc): State<Arc<core::Service>>,
+    State(cache): State<Arc<dyn nut19::Cache>>,
+    Json(request): Json<wire_melt::MeltQuoteOnchainRequest>,
+) -> Result<Json<wire_melt::MeltQuoteOnchainResponse>> {
+    let now = time::OffsetDateTime::now_utc();
+    let key = nut19::onchain::melt_quote::request_to_key(request.clone());
+    if let Some(blob) = cache.load(key).await {
+        let response = nut19::onchain::melt_quote::blob_to_response(blob);
+        return Ok(Json(response));
+    }
+    let wdc = onchain::WildcatCl { core: core_srvc };
+    let response = ctrl
+        .create_onchain_melt_quote(&wdc, clowder.as_ref(), request, now)
+        .await?;
+    let blob = nut19::onchain::melt_quote::response_to_blob(&response);
+    cache.store_and_clean(key, blob, now).await;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, clowder, core_srvc, vault_srvc, cache))]
+pub async fn melt_onchain(
+    State(ctrl): State<Arc<onchain::Service>>,
+    State(clowder): State<Arc<dyn onchain::ClowderClient>>,
+    State(core_srvc): State<Arc<core::Service>>,
+    State(vault_srvc): State<Arc<vault::Service>>,
+    State(cache): State<Arc<dyn nut19::Cache>>,
+    Json(request): Json<wire_melt::MeltOnchainRequest>,
+) -> Result<Json<wire_melt::MeltOnchainResponse>> {
+    let now = time::OffsetDateTime::now_utc();
+    let key = nut19::onchain::melt::request_to_key(request.clone());
+    if let Some(blob) = cache.load(key).await {
+        let response = nut19::onchain::melt::blob_to_response(blob);
+        return Ok(Json(response));
+    }
+    let wdc = onchain::WildcatCl { core: core_srvc };
+    let vault = onchain::VaultSrvc { vault: vault_srvc };
+    let response = ctrl
+        .melt_onchain(&wdc, clowder.as_ref(), &vault, request, now)
+        .await?;
+    let blob = nut19::onchain::melt::response_to_blob(&response);
+    cache.store_and_clean(key, blob, now).await;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, clowder))]
+pub async fn melt_onchain_estimate(
+    State(ctrl): State<Arc<onchain::Service>>,
+    State(clowder): State<Arc<dyn onchain::ClowderClient>>,
+    Json(request): Json<wire_melt::MeltOnchainEstimateRequest>,
+) -> Result<Json<wire_melt::MeltOnchainEstimateResponse>> {
+    let response = ctrl
+        .estimate_onchain_melt(clowder.as_ref(), request)
+        .await?;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn melt_onchain_config(
+    State(ctrl): State<Arc<onchain::Service>>,
+) -> Result<Json<wire_melt::MeltOnchainConfigResponse>> {
+    let response = wire_melt::MeltOnchainConfigResponse {
+        melt_fee_ppk: ctrl.melt_fee_ppk,
+    };
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, clowder, core_srvc))]
+pub async fn mint_quote_onchain(
+    State(ctrl): State<Arc<onchain::Service>>,
+    State(clowder): State<Arc<dyn onchain::ClowderClient>>,
+    State(core_srvc): State<Arc<core::Service>>,
+    Json(request): Json<wire_mint::OnchainMintQuoteRequest>,
+) -> Result<Json<wire_mint::OnchainMintQuoteResponse>> {
+    let now = time::OffsetDateTime::now_utc();
+    let wdc = onchain::WildcatCl { core: core_srvc };
+    let response = ctrl
+        .create_onchain_mint_quote(&wdc, clowder.as_ref(), request, now)
+        .await?;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, clowder))]
+pub async fn mint_onchain(
+    State(ctrl): State<Arc<onchain::Service>>,
+    State(clowder): State<Arc<dyn onchain::ClowderClient>>,
+    Json(request): Json<wire_mint::OnchainMintRequest>,
+) -> Result<Json<cashu::MintResponse>> {
+    let signatures = ctrl
+        .mint_onchain(clowder.as_ref(), request.quote, request.alpha_id)
+        .await?;
+    let response = cashu::MintResponse { signatures };
     Ok(Json(response))
 }

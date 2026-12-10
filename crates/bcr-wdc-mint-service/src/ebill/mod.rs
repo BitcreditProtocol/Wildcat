@@ -21,9 +21,12 @@ pub struct MintOperation {
     pub uid: Uuid,
     pub kid: cashu::Id,
     pub pub_key: cashu::PublicKey,
+    /// the amount the wallet is allowed to mint
     pub target: u64,
     pub minted: u64,
     pub bill_id: BillId,
+    /// bill sum - target, minted by the treasury into its vault with the first wallet mint
+    pub fee: u64,
 }
 
 #[cfg_attr(test, mockall::automock)]
@@ -44,7 +47,6 @@ pub trait WildcatClient: Send + Sync {
     async fn store(&self, signatures: Vec<(cashu::PublicKey, cashu::BlindSignature)>)
         -> Result<()>;
     async fn burn(&self, proofs: Vec<cashu::Proof>) -> Result<()>;
-    async fn recover(&self, proofs: Vec<cashu::Proof>) -> Result<()>;
 
     /// Fetches metadata for deriving the request to pay address from E-Bill, returns block id and previous block hash
     async fn prepare_request_to_pay(
