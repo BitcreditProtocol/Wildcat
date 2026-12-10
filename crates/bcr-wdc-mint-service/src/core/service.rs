@@ -548,15 +548,6 @@ impl Service {
         Ok(fps.into_iter().map(|fp| fp.y.into()).collect())
     }
 
-    pub async fn recover(&self, proofs: &[cashu::Proof]) -> Result<()> {
-        let ys = proofs
-            .iter()
-            .map(|proof| cashu::dhke::hash_to_curve(proof.secret.as_bytes()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        self.repository.proofs_remove(&ys).await?;
-        Ok(())
-    }
-
     pub async fn reserve(&self, ys: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()> {
         self.repository.ys_store(ys, deadline).await
     }

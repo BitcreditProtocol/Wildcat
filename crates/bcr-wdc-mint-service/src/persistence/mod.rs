@@ -46,7 +46,6 @@ pub trait Repository: Send + Sync {
     async fn swap_load(&self, commitment: &schnorr::Signature) -> Result<Option<StoredCommitment>>;
     /// WARNING: this method should do strict insert. all or nothing
     async fn proofs_insert(&self, tokens: Vec<cashu::Proof>) -> Result<()>;
-    async fn proofs_remove(&self, tokens: &[cashu::PublicKey]) -> Result<()>;
     async fn proofs_contains(&self, y: cashu::PublicKey) -> Result<Option<cashu::ProofState>>;
     async fn commitment_store(
         &self,
@@ -95,13 +94,14 @@ pub struct StoredCommitment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ebill, error::Error, vault};
+    use crate::{ebill, error::Error, onchain, vault};
     use bcr_common::{cashu::ProofsMethods, core, core_tests};
     use bcr_wdc_utils::signatures::test_utils as signatures_test;
     use bitcoin::{
         key::rand,
         secp256k1::{self as secp, schnorr},
     };
+    use std::str::FromStr;
     use uuid::Uuid;
 
     fn random_cdk_pks(sz: usize) -> Vec<cashu::PublicKey> {
@@ -1443,6 +1443,7 @@ mod tests {
             target: 0,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         db.mint_store(op).await.unwrap();
     }
@@ -1469,6 +1470,7 @@ mod tests {
             target: 0,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         db.mint_store(op.clone()).await.unwrap();
         let res = db.mint_store(op).await;
@@ -1497,6 +1499,7 @@ mod tests {
             target: 64,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         db.mint_store(op.clone()).await.unwrap();
         let other = ebill::MintOperation {
@@ -1529,6 +1532,7 @@ mod tests {
             target: 64,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         let absent = db.mint_lookup_by_bill(op.bill_id.clone()).await.unwrap();
         assert!(absent.is_none());
@@ -1564,6 +1568,7 @@ mod tests {
             target: 0,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         db.mint_store(op.clone()).await.unwrap();
         let res = db.mint_load(op.uid).await.unwrap();
@@ -1593,6 +1598,7 @@ mod tests {
             target: 0,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         db.mint_store(op.clone()).await.unwrap();
         db.mint_update_field(op.uid, 0, 100u64).await.unwrap();
@@ -1623,6 +1629,7 @@ mod tests {
             target: 0,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         db.mint_store(op1.clone()).await.unwrap();
         let op2 = ebill::MintOperation {
@@ -1632,6 +1639,7 @@ mod tests {
             target: 0,
             minted: 0,
             bill_id: bcr_common::core_tests::random_bill_id(),
+            fee: 0,
         };
         db.mint_store(op2.clone()).await.unwrap();
         let res = db.mint_list(kid.into()).await.unwrap();
@@ -1639,5 +1647,131 @@ mod tests {
         let rids: Vec<_> = res.iter().map(|op| op.uid).collect();
         assert!(rids.contains(&op1.uid));
         assert!(rids.contains(&op2.uid));
+    }
+
+    //////////////////////////////////////////////////////////////////// onchain::Repository
+    fn init_inmemory_onchain_db() -> impl onchain::Repository {
+        inmemory::OnChainMap::default()
+    }
+
+    #[tokio::test]
+    async fn test_onchain_update_mintop_status() {
+        let db = init_inmemory_onchain_db();
+        onchain_update_mintop_status(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_onchain_update_mintop_status_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBOnChain::from_pool(pool);
+        onchain_update_mintop_status(db).await;
+    }
+    async fn onchain_update_mintop_status(db: impl onchain::Repository) {
+        let keys = core_tests::generate_random_ecash_keyset();
+        let kid = keys.0.id;
+        let amounts = vec![cashu::Amount::from(100u64)];
+        let blinds = signatures_test::generate_blinds(kid.into(), &amounts)
+            .into_iter()
+            .map(|(blind, _, _)| blind)
+            .map(cashu::BlindedMessage::from)
+            .collect();
+        let op = onchain::MintOperation {
+            qid: Uuid::new_v4(),
+            kid: kid.into(),
+            target: bitcoin::Amount::ZERO,
+            recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
+            expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            status: onchain::MintStatus::Pending { blinds },
+        };
+        db.store_mintop(op.clone()).await.unwrap();
+        let mut signatures = core_tests::generate_ecash_signatures(&keys.1, &amounts);
+        signatures[0].dleq = Some(cashu::BlindSignatureDleq {
+            e: cashu::SecretKey::generate(),
+            s: cashu::SecretKey::generate(),
+        });
+        let status = onchain::MintStatus::Paid {
+            signatures: signatures.clone(),
+        };
+        db.update_mintop_status(op.qid, status).await.unwrap();
+        let res = db.load_mintop(op.qid).await.unwrap();
+        let onchain::MintStatus::Paid { signatures: loaded } = res.status else {
+            panic!("expected Paid status");
+        };
+        assert_eq!(loaded, signatures);
+    }
+
+    #[tokio::test]
+    async fn test_onchain_list_pending_mintops() {
+        let db = init_inmemory_onchain_db();
+        onchain_list_pending_mintops(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_onchain_list_pending_mintops_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBOnChain::from_pool(pool);
+        onchain_list_pending_mintops(db).await;
+    }
+    async fn onchain_list_pending_mintops(db: impl onchain::Repository) {
+        let keys = core_tests::generate_random_ecash_keyset();
+        let kid = keys.0.id;
+        let amounts = vec![cashu::Amount::from(100u64)];
+        let now = time::OffsetDateTime::now_utc();
+        let blinds = signatures_test::generate_blinds(kid.into(), &amounts)
+            .into_iter()
+            .map(|(blind, _, _)| blind)
+            .map(cashu::BlindedMessage::from)
+            .collect();
+        let op = onchain::MintOperation {
+            qid: Uuid::new_v4(),
+            kid: kid.into(),
+            target: bitcoin::Amount::ZERO,
+            recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
+            expiry: now + time::Duration::hours(1),
+            status: onchain::MintStatus::Pending { blinds },
+        };
+        db.store_mintop(op.clone()).await.unwrap();
+        let pending = db.list_pending_mintops(now).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0], op.qid);
+    }
+
+    #[tokio::test]
+    async fn test_onchain_list_pending_meltops_roundtrip() {
+        let db = init_inmemory_onchain_db();
+        onchain_list_pending_meltops_roundtrip(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_onchain_list_pending_meltops_roundtrip_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBOnChain::from_pool(pool);
+        onchain_list_pending_meltops_roundtrip(db).await;
+    }
+    async fn onchain_list_pending_meltops_roundtrip(db: impl onchain::Repository) {
+        let qid = Uuid::new_v4();
+        let input_ys = vec![
+            cashu::PublicKey::from(core::generate_random_keypair().public_key()),
+            cashu::PublicKey::from(core::generate_random_keypair().public_key()),
+        ];
+        let wallet_key = cashu::PublicKey::from(core::generate_random_keypair().public_key());
+        let commitment = signatures_test::random_schnorr_signature();
+        let now = time::OffsetDateTime::now_utc();
+        let meltop = onchain::MeltOperation {
+            qid,
+            target: bitcoin::Amount::from_sat(1000),
+            available: 2000,
+            fees: 10,
+            address: String::from("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC"),
+            wallet_key,
+            commitment,
+            expiry: now + time::Duration::hours(1),
+            fp_digest: [7u8; 32],
+            input_ys,
+            status: onchain::MeltStatus::Pending,
+        };
+        db.store_meltop(meltop, now).await.unwrap();
+        let pending = db.list_pending_meltops(now).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0], qid);
+        let loaded = db.load_meltop(qid).await.unwrap();
+        assert_eq!(loaded.fp_digest, [7u8; 32]);
     }
 }

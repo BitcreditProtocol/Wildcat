@@ -36,10 +36,16 @@ impl Service {
         kid: cashu::Id,
         pub_key: cashu::PublicKey,
         amount: u64,
+        discounted: u64,
         bill_id: BillId,
         _now: TStamp,
     ) -> Result<()> {
         let _kinfo = wdc_cl.info(kid).await?;
+        let fee = amount.checked_sub(discounted).ok_or_else(|| {
+            Error::InvalidInput(BRError::Generic(format!(
+                "discounted {discounted} exceeds bill amount {amount}"
+            )))
+        })?;
         let new = MintOperation {
             uid,
             kid,
@@ -47,6 +53,7 @@ impl Service {
             target: amount,
             minted: 0,
             bill_id,
+            fee,
         };
         if let Some(existing) = self.repo.mint_lookup_by_bill(new.bill_id.clone()).await? {
             if !is_same_op(&existing, &new) {
@@ -229,7 +236,16 @@ mod tests {
         };
         let now = time::OffsetDateTime::now_utc();
         let err = service
-            .new_minting_operation(&core_cl, uid, kid.into(), pub_key, amount, bill_id, now)
+            .new_minting_operation(
+                &core_cl,
+                uid,
+                kid.into(),
+                pub_key,
+                amount,
+                amount,
+                bill_id,
+                now,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -269,6 +285,7 @@ mod tests {
             target: amount,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: 0,
         };
         repo.expect_mint_store()
             .times(1)
@@ -281,7 +298,16 @@ mod tests {
         };
         let now = time::OffsetDateTime::now_utc();
         service
-            .new_minting_operation(&core_cl, uid, kid.into(), pub_key, amount, bill_id, now)
+            .new_minting_operation(
+                &core_cl,
+                uid,
+                kid.into(),
+                pub_key,
+                amount,
+                amount,
+                bill_id,
+                now,
+            )
             .await
             .unwrap();
     }
@@ -311,6 +337,7 @@ mod tests {
             target: amount,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: 0,
         };
         repo.expect_mint_lookup_by_bill()
             .times(1)
@@ -328,7 +355,16 @@ mod tests {
         };
         let now = time::OffsetDateTime::now_utc();
         service
-            .new_minting_operation(&core_cl, uid, kid.into(), pub_key, amount, bill_id, now)
+            .new_minting_operation(
+                &core_cl,
+                uid,
+                kid.into(),
+                pub_key,
+                amount,
+                amount,
+                bill_id,
+                now,
+            )
             .await
             .unwrap();
     }
@@ -357,6 +393,7 @@ mod tests {
             target: amount,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: 0,
         };
         repo.expect_mint_lookup_by_bill()
             .times(1)
@@ -374,6 +411,7 @@ mod tests {
                 Uuid::new_v4(),
                 kid.into(),
                 pub_key,
+                amount,
                 amount,
                 bill_id,
                 now,
@@ -408,6 +446,7 @@ mod tests {
             target: 128,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: 0,
         };
         repo.expect_mint_lookup_by_bill()
             .times(1)
@@ -420,7 +459,16 @@ mod tests {
         };
         let now = time::OffsetDateTime::now_utc();
         let err = service
-            .new_minting_operation(&core_cl, uid, kid.into(), pub_key, amount, bill_id, now)
+            .new_minting_operation(
+                &core_cl,
+                uid,
+                kid.into(),
+                pub_key,
+                amount,
+                amount,
+                bill_id,
+                now,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)));
@@ -455,6 +503,7 @@ mod tests {
             target: amount,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: 0,
         };
         repo.expect_mint_store()
             .times(1)
@@ -487,6 +536,7 @@ mod tests {
                 kid.into(),
                 pub_key,
                 amount,
+                amount,
                 bill_id.clone(),
                 now,
             )
@@ -494,7 +544,16 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::ClowderClient(_)));
         service
-            .new_minting_operation(&core_cl, uid, kid.into(), pub_key, amount, bill_id, now)
+            .new_minting_operation(
+                &core_cl,
+                uid,
+                kid.into(),
+                pub_key,
+                amount,
+                amount,
+                bill_id,
+                now,
+            )
             .await
             .unwrap();
     }
@@ -536,6 +595,7 @@ mod tests {
             target: amount,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: 0,
         };
         repo.expect_mint_lookup_by_bill()
             .times(1)
@@ -548,7 +608,16 @@ mod tests {
         };
         let now = time::OffsetDateTime::now_utc();
         service
-            .new_minting_operation(&core_cl, uid, kid.into(), pub_key, amount, bill_id, now)
+            .new_minting_operation(
+                &core_cl,
+                uid,
+                kid.into(),
+                pub_key,
+                amount,
+                amount,
+                bill_id,
+                now,
+            )
             .await
             .unwrap();
     }
@@ -585,6 +654,7 @@ mod tests {
             target: amount,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: 0,
         };
         repo.expect_mint_lookup_by_bill()
             .times(1)
@@ -597,7 +667,16 @@ mod tests {
         };
         let now = time::OffsetDateTime::now_utc();
         let err = service
-            .new_minting_operation(&core_cl, uid, kid.into(), pub_key, amount, bill_id, now)
+            .new_minting_operation(
+                &core_cl,
+                uid,
+                kid.into(),
+                pub_key,
+                amount,
+                amount,
+                bill_id,
+                now,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)));
@@ -641,6 +720,7 @@ mod tests {
             target: total,
             minted: 0,
             bill_id: bill_id.clone(),
+            fee: total,
         };
         mintop_repo
             .expect_mint_load()
@@ -742,6 +822,7 @@ mod tests {
             target: total,
             minted: 0,
             bill_id: core_tests::random_bill_id(),
+            fee: total,
         };
         mintop_repo
             .expect_mint_load()
@@ -832,6 +913,7 @@ mod tests {
             target: total,
             minted: 0,
             bill_id,
+            fee: total,
         };
         mintop_repo
             .expect_mint_load()
