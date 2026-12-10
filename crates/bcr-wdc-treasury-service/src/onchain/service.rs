@@ -473,9 +473,12 @@ impl Service {
         if issued.is_empty() {
             return Err(Error::InvalidInput(String::from("nothing to reclaim")));
         }
+        let reclaimed = issued.iter().fold(self.mint_reclaim_fee, |reclaimed, b| {
+            reclaimed + bitcoin::Amount::from_sat(b.amount.to_u64())
+        });
         let signatures = self.wdc.sign(issued).await?;
         self.clowder_cl
-            .reclaim_onchain(op.qid, kid, uncredited, signatures)
+            .reclaim_onchain(op.qid, kid, reclaimed, signatures)
             .await
     }
 }
@@ -645,7 +648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reclaim_issues_the_uncredited_amount_less_the_fee_to_the_quote_wallet() {
+    async fn reclaim_credits_what_it_issues_plus_the_fee_to_the_quote_wallet() {
         let mut wdc = MockWildcatClient::new();
         let mut repo = MockRepository::new();
         let mut clowder = MockClowderClient::new();
@@ -666,14 +669,14 @@ mod tests {
             .returning(move || Ok(info.id.into()));
         clowder
             .expect_verify_onchain_mint_reclaim()
-            .returning(|_, _| Ok(bitcoin::Amount::from_sat(13)));
+            .returning(|_, _| Ok(bitcoin::Amount::from_sat(16)));
         wdc.expect_sign()
-            .withf(|blinds| blinds.iter().map(|b| b.amount.to_u64()).eq([2, 8]))
+            .withf(|blinds| blinds.iter().map(|b| b.amount.to_u64()).eq([1, 2, 8]))
             .times(1)
             .returning(|_| Ok(vec![]));
         clowder
             .expect_reclaim_onchain()
-            .withf(|_, _, reclaimed, _| reclaimed.to_sat() == 13)
+            .withf(|_, _, reclaimed, _| reclaimed.to_sat() == 14)
             .times(1)
             .returning(|_, _, _, signatures| Ok(signatures));
         let service = Service {
@@ -689,7 +692,7 @@ mod tests {
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
         };
-        let amounts = [1u64, 2, 4, 8].map(Amount::from);
+        let amounts = [1u64, 2, 8].map(Amount::from);
         let blinds: Vec<_> = signatures_test::generate_blinds(keyset.id.into(), &amounts)
             .into_iter()
             .map(|b| b.0)
