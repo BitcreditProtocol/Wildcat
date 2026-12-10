@@ -15,40 +15,39 @@ pub struct MintOpMonitor {
 }
 
 impl MintOpMonitor {
-    async fn check_pendings(&self, now: TStamp) -> Result<()> {
-        let pendings = self.srvc.repo.list_pending_mintops(now).await?;
+    async fn check_pendings(&self) -> Result<()> {
+        let pendings = self.srvc.repo.list_pending_mintops().await?;
         for pending in pendings {
             let op = self.srvc.repo.load_mintop(pending).await?;
             let MintStatus::Pending { blinds } = op.status else {
                 tracing::warn!("mintop {pending} is not pending, skipping");
                 continue;
             };
-            let received = self
+            let settled = self
                 .srvc
                 .clowder_cl
-                .verify_onchain_mint_payment(op.qid, op.kid, op.target)
+                .verify_onchain_mint_payment(op.qid, op.kid, op.target, op.expiry)
                 .await?;
-            if received >= op.target {
-                tracing::info!("mintop {pending} {received} >= {}", op.target);
-                let issued = issued(&blinds, |b| b.amount.to_u64(), received.to_sat())
-                    .into_iter()
-                    .cloned()
-                    .collect();
+            let Some(received) = settled else {
+                continue;
+            };
+            let issued: Vec<_> = issued(&blinds, |b| b.amount.to_u64(), received.to_sat())
+                .into_iter()
+                .cloned()
+                .collect();
+            let new = if issued.is_empty() {
+                tracing::info!("mintop {pending} expired");
+                MintStatus::Expired
+            } else {
+                tracing::info!("mintop {pending} received {received} of {}", op.target);
                 let signatures = self.srvc.wdc.sign(issued).await?;
-                let new = MintStatus::Paid {
-                    signatures: signatures.clone(),
-                };
                 self.srvc
                     .clowder_cl
-                    .mint_onchain(op.qid, op.kid, signatures)
+                    .mint_onchain(op.qid, op.kid, signatures.clone())
                     .await?;
-                self.srvc.repo.update_mintop_status(op.qid, new).await?;
-            } else if op.expiry < now {
-                // TODO: we should accept transactions included in the first block after expiry
-                tracing::info!("mintop {pending} expired");
-                let new = MintStatus::Expired;
-                self.srvc.repo.update_mintop_status(op.qid, new).await?;
-            }
+                MintStatus::Paid { signatures }
+            };
+            self.srvc.repo.update_mintop_status(op.qid, new).await?;
         }
         Ok(())
     }
@@ -56,8 +55,8 @@ impl MintOpMonitor {
 
 #[async_trait]
 impl Routine for MintOpMonitor {
-    async fn run_task(&self, now: TStamp) -> AnyResult<Option<std::time::Duration>> {
-        self.check_pendings(now).await?;
+    async fn run_task(&self, _now: TStamp) -> AnyResult<Option<std::time::Duration>> {
+        self.check_pendings().await?;
         Ok(None)
     }
 }
@@ -72,8 +71,7 @@ mod tests {
     use bcr_wdc_utils::signatures::test_utils as signatures_test;
     use std::str::FromStr;
 
-    #[tokio::test]
-    async fn signs_the_blinds_the_received_amount_covers() {
+    async fn check(settled: Option<u64>, signed: &'static [u64], updates: usize) {
         let mut wdc = MockWildcatClient::new();
         let mut repo = MockRepository::new();
         let mut clowder = MockClowderClient::new();
@@ -89,29 +87,32 @@ mod tests {
             recipient: bitcoin::Address::from_str("1BwBExCU5qfkt1G7rqX8zDkKhhGe2p9Fdb").unwrap(),
             target: bitcoin::Amount::from_sat(5),
             expiry: time::OffsetDateTime::now_utc(),
+            wallet_key: None,
             status: MintStatus::Pending { blinds },
         };
         let (qid, target) = (op.qid, op.target);
         repo.expect_list_pending_mintops()
-            .returning(move |_| Ok(vec![qid]));
+            .returning(move || Ok(vec![qid]));
         repo.expect_load_mintop().returning(move |_| Ok(op.clone()));
         clowder
             .expect_verify_onchain_mint_payment()
-            .withf(move |_, _, payment_amount| *payment_amount == target)
-            .returning(|_, _, _| Ok(bitcoin::Amount::from_sat(10)));
+            .withf(move |_, _, payment_amount, _| *payment_amount == target)
+            .returning(move |_, _, _, _| Ok(settled.map(bitcoin::Amount::from_sat)));
         wdc.expect_sign()
-            .withf(|blinds| {
-                let signed: Vec<u64> = blinds.iter().map(|b| b.amount.to_u64()).collect();
-                signed == [2, 8]
+            .withf(move |blinds| {
+                blinds
+                    .iter()
+                    .map(|b| b.amount.to_u64())
+                    .eq(signed.iter().copied())
             })
-            .times(1)
+            .times(usize::from(!signed.is_empty()))
             .returning(|_| Ok(vec![]));
         clowder
             .expect_mint_onchain()
-            .times(1)
+            .times(usize::from(!signed.is_empty()))
             .returning(|_, _, signatures| Ok(signatures));
         repo.expect_update_mintop_status()
-            .times(1)
+            .times(updates)
             .returning(|_, _| Ok(()));
         let monitor = MintOpMonitor {
             srvc: Arc::new(Service {
@@ -121,6 +122,7 @@ mod tests {
                 melt_quote_expiry: time::Duration::seconds(3600),
                 mint_quote_expiry: time::Duration::seconds(3600),
                 min_mint_threshold: bitcoin::Amount::ZERO,
+                mint_reclaim_fee: bitcoin::Amount::ZERO,
                 melt_fee_ppk: 10,
                 min_feerate_sat_per_vb: 1.0,
                 alpha_id: core::generate_random_keypair().public_key(),
@@ -128,9 +130,18 @@ mod tests {
             }),
         };
 
-        monitor
-            .check_pendings(time::OffsetDateTime::now_utc())
-            .await
-            .unwrap();
+        monitor.check_pendings().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signs_the_blinds_the_received_amount_covers() {
+        check(Some(10), &[2, 8], 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_quote_settled_below_its_target_is_signed_for_what_it_received() {
+        check(Some(3), &[1, 2], 1).await;
+        check(Some(0), &[], 1).await;
+        check(None, &[], 0).await;
     }
 }

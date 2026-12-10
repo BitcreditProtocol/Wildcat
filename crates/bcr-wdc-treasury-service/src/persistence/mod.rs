@@ -934,6 +934,7 @@ mod tests {
             target: bitcoin::Amount::ZERO,
             recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
             expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            wallet_key: None,
             status: onchain::MintStatus::Pending { blinds },
         };
         db.store_mintop(op.clone()).await.unwrap();
@@ -980,10 +981,11 @@ mod tests {
             target: bitcoin::Amount::ZERO,
             recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
             expiry: now + time::Duration::hours(1),
+            wallet_key: None,
             status: onchain::MintStatus::Pending { blinds },
         };
         db.store_mintop(op.clone()).await.unwrap();
-        let pending = db.list_pending_mintops(now).await.unwrap();
+        let pending = db.list_pending_mintops().await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0], op.qid);
     }

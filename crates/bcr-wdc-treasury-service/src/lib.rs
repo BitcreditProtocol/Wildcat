@@ -94,6 +94,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         min_confirmations,
         melt_fee_ppk,
         min_mint_threshold,
+        mint_reclaim_fee,
         min_feerate_sat_per_vb,
         ..
     } = onchain;
@@ -135,6 +136,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         repo: onchain_repo,
         clowder_cl: Arc::new(clowder_cl),
         min_mint_threshold,
+        mint_reclaim_fee,
         melt_fee_ppk,
         min_feerate_sat_per_vb,
         alpha_id: my_pk,
@@ -394,6 +396,10 @@ where
         .route(
             cl_treasury::web_ep::MINT_ONCHAIN_V1,
             post(web::mint_onchain),
+        )
+        .route(
+            cl_treasury::web_ep::MINT_ONCHAIN_RECLAIM_V1,
+            post(web::reclaim_onchain_mint),
         )
         .route(cl_treasury::web_ep::EBILLMINT_V1, post(web::mint_ebill));
     let admin = Router::new()

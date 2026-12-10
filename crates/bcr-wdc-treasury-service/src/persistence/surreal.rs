@@ -189,6 +189,8 @@ struct OnChainMintOperationDBEntry {
     target: bitcoin::Amount,
     #[serde(with = "time::serde::rfc3339")]
     expiry: crate::TStamp,
+    #[serde(default)]
+    wallet_key: Option<cashu::PublicKey>,
     status: MintStatusDBEntry,
 }
 impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
@@ -199,6 +201,7 @@ impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
             recipient: op.recipient,
             target: op.target,
             expiry: op.expiry,
+            wallet_key: op.wallet_key,
             status: op.status.into(),
         }
     }
@@ -211,6 +214,7 @@ impl From<OnChainMintOperationDBEntry> for onchain::MintOperation {
             recipient: op.recipient,
             target: op.target,
             expiry: op.expiry,
+            wallet_key: op.wallet_key,
             status: op.status.into(),
         }
     }
@@ -349,22 +353,6 @@ impl DBOnChain {
         Ok(Self { db: db_connection })
     }
 
-    async fn mintops_mark_expired(&self, now: TStamp) -> SurrealResult<()> {
-        self.db
-            .query(
-                "
-            UPDATE type::table($table)
-            SET status = $expired
-            WHERE status != $expired AND expiry < $now
-            ",
-            )
-            .bind(("table", Self::MINTS_TABLE))
-            .bind(("expired", onchain::MintStatus::Expired))
-            .bind(("now", bcr_wdc_utils::surreal::tstamp_param(now)))
-            .await?;
-        Ok(())
-    }
-
     async fn meltops_mark_expired(&self, now: TStamp) -> SurrealResult<()> {
         self.db
             .query(
@@ -464,11 +452,8 @@ impl onchain::Repository for DBOnChain {
             .ok_or_else(|| Error::ResourceNotFound(qid.to_string()))
     }
 
-    async fn list_pending_mintops(&self, now: TStamp) -> Result<Vec<Uuid>> {
+    async fn list_pending_mintops(&self) -> Result<Vec<Uuid>> {
         ensure_writable(&self.db, Self::MIGRATION_KEY).await?;
-        self.mintops_mark_expired(now)
-            .await
-            .map_err(|e| Error::DB(anyhow!(e)))?;
         let entry: Vec<Uuid> = self
             .db
             .query("SELECT qid FROM type::table($table) WHERE status.status == $status")

@@ -147,6 +147,16 @@ pub async fn mint_onchain(
     Ok(Json(response))
 }
 
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn reclaim_onchain_mint(
+    State(ctrl): State<Arc<onchain::Service>>,
+    Json(request): Json<wire_mint::OnchainMintReclaimRequest>,
+) -> Result<Json<wire_mint::OnchainMintResponse>> {
+    let signatures = ctrl.reclaim_onchain_mint(request).await?;
+    let response = wire_mint::OnchainMintResponse { signatures };
+    Ok(Json(response))
+}
+
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, vault_srvc, cache))]
 pub async fn mint_ebill(
     State(ctrl): State<Arc<ebill::Service>>,
