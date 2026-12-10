@@ -168,6 +168,25 @@ impl ClowderClient for ClowderCl {
         Ok(response.uncredited)
     }
 
+    async fn mint_deposits(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Vec<wire_mint::OnchainMintDeposit>> {
+        let expiry = expiry.unix_timestamp().max(0) as u64;
+        let response = self
+            .rest
+            .mint_deposits(qid, kid, self.min_confirmations, payment_amount, expiry)
+            .await?;
+        Ok(response.deposits)
+    }
+
+    fn min_confirmations(&self) -> u32 {
+        self.min_confirmations
+    }
+
     async fn mint_onchain(
         &self,
         qid: Uuid,

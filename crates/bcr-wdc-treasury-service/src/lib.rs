@@ -401,6 +401,14 @@ where
             cl_treasury::web_ep::MINT_ONCHAIN_RECLAIM_V1,
             post(web::reclaim_onchain_mint),
         )
+        .route(
+            cl_treasury::web_ep::MINTQUOTE_ONCHAIN_STATUS_V1,
+            axum::routing::get(web::mint_quote_onchain_status),
+        )
+        .route(
+            cl_treasury::web_ep::MINT_ONCHAIN_CONFIG_V1,
+            axum::routing::get(web::mint_onchain_config),
+        )
         .route(cl_treasury::web_ep::EBILLMINT_V1, post(web::mint_ebill));
     let admin = Router::new()
         .route(

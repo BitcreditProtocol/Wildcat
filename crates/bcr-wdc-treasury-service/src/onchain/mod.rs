@@ -68,6 +68,14 @@ pub trait ClowderClient: Send + Sync {
         qid: Uuid,
         kid: cashu::Id,
     ) -> Result<bitcoin::Amount>;
+    async fn mint_deposits(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Vec<wire_mint::OnchainMintDeposit>>;
+    fn min_confirmations(&self) -> u32;
     async fn mint_onchain(
         &self,
         qid: Uuid,
