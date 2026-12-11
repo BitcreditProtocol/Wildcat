@@ -1,7 +1,7 @@
 // ----- standard library imports
 use std::sync::Arc;
 // ----- extra library imports
-use axum::extract::{Json, State};
+use axum::extract::{Json, Path, State};
 use bcr_common::{
     cashu,
     client::clowder::ClowderNatsClient,
@@ -144,6 +144,32 @@ pub async fn mint_onchain(
 ) -> Result<Json<cashu::MintResponse>> {
     let signatures = ctrl.mint_onchain(request.quote, request.alpha_id).await?;
     let response = cashu::MintResponse { signatures };
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn mint_quote_onchain_status(
+    State(ctrl): State<Arc<onchain::Service>>,
+    Path(qid): Path<uuid::Uuid>,
+) -> Result<Json<wire_mint::OnchainMintQuoteStatusResponse>> {
+    let response = ctrl.onchain_mint_quote_status(qid).await?;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn mint_onchain_config(
+    State(ctrl): State<Arc<onchain::Service>>,
+) -> Result<Json<wire_mint::OnchainMintConfigResponse>> {
+    Ok(Json(ctrl.onchain_mint_config()))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn reclaim_onchain_mint(
+    State(ctrl): State<Arc<onchain::Service>>,
+    Json(request): Json<wire_mint::OnchainMintReclaimRequest>,
+) -> Result<Json<wire_mint::OnchainMintResponse>> {
+    let signatures = ctrl.reclaim_onchain_mint(request).await?;
+    let response = wire_mint::OnchainMintResponse { signatures };
     Ok(Json(response))
 }
 

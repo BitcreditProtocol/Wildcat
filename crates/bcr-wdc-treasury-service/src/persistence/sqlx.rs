@@ -1032,6 +1032,8 @@ struct OnChainMintOpBlobV1 {
     recipient: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     kid: ecash::Id,
     target: bitcoin::Amount,
+    #[serde(default)]
+    wallet_key: Option<cashu::PublicKey>,
 }
 
 fn onchain_mintop_to_row(
@@ -1048,6 +1050,7 @@ fn onchain_mintop_to_row(
         recipient: op.recipient,
         kid: ecash::Id::from(op.kid),
         target: op.target,
+        wallet_key: op.wallet_key,
     };
     let status = op.status.discriminant();
     match op.status {
@@ -1070,11 +1073,12 @@ fn onchain_mintop_from_row(
     expiry: TStamp,
     blob: OnChainMintOpBlob,
 ) -> Result<onchain::MintOperation> {
-    let (recipient, kid, target, blinds, signatures) = match blob {
+    let (recipient, kid, target, wallet_key, blinds, signatures) = match blob {
         OnChainMintOpBlob::V1(blob) => (
             blob.recipient,
             blob.kid,
             blob.target,
+            blob.wallet_key,
             blob.blinds,
             blob.signatures,
         ),
@@ -1103,6 +1107,7 @@ fn onchain_mintop_from_row(
         recipient,
         kid: cashu::Id::from(kid),
         target,
+        wallet_key,
     };
     Ok(op)
 }
@@ -1230,22 +1235,6 @@ impl DBOnChain {
         Self { pool }
     }
 
-    async fn mintops_mark_expired(&self, now: TStamp) -> Result<()> {
-        sqlx::query!(
-            r#"
-            UPDATE treasury_onchain_mint_ops
-            SET status = $2
-            WHERE status != $2 AND expiry < $1
-            "#,
-            now,
-            onchain::MintStatusDiscriminants::Expired.to_string(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| Error::DB(anyhow!(e)))?;
-        Ok(())
-    }
-
     async fn meltops_mark_expired(&self, now: TStamp) -> Result<()> {
         sqlx::query!(
             r#"
@@ -1312,8 +1301,7 @@ impl onchain::Repository for DBOnChain {
         Ok(op)
     }
 
-    async fn list_pending_mintops(&self, now: TStamp) -> Result<Vec<Uuid>> {
-        self.mintops_mark_expired(now).await?;
+    async fn list_pending_mintops(&self) -> Result<Vec<Uuid>> {
         let results = sqlx::query!(
             r#"
             SELECT qid FROM treasury_onchain_mint_ops WHERE status = $1
@@ -1659,6 +1647,7 @@ mod tests {
                 recipient: recipient.clone(),
                 kid: proof.keyset_id,
                 target: bitcoin::Amount::from_sat(8),
+                wallet_key: None,
             };
             let (qid, discriminant, expiry, blob) = onchain_mintop_to_row(op.clone()).unwrap();
             assert_eq!(blob["data"][field], cashu_json);

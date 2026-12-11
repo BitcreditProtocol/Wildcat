@@ -145,12 +145,46 @@ impl ClowderClient for ClowderCl {
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Option<bitcoin::Amount>> {
+        let expiry = expiry.unix_timestamp().max(0) as u64;
+        let response = self
+            .rest
+            .verify_mint_payment(qid, kid, self.min_confirmations, payment_amount, expiry)
+            .await?;
+        Ok(response.settled.then_some(response.amount))
+    }
+
+    async fn verify_onchain_mint_reclaim(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
     ) -> Result<bitcoin::Amount> {
         let response = self
             .rest
-            .verify_mint_payment(qid, kid, self.min_confirmations)
+            .verify_mint_reclaim(qid, kid, self.min_confirmations)
             .await?;
-        Ok(response.amount)
+        Ok(response.uncredited)
+    }
+
+    async fn mint_deposits(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Vec<wire_mint::OnchainMintDeposit>> {
+        let expiry = expiry.unix_timestamp().max(0) as u64;
+        let response = self
+            .rest
+            .mint_deposits(qid, kid, self.min_confirmations, payment_amount, expiry)
+            .await?;
+        Ok(response.deposits)
+    }
+
+    fn min_confirmations(&self) -> u32 {
+        self.min_confirmations
     }
 
     async fn mint_onchain(
@@ -166,6 +200,28 @@ impl ClowderClient for ClowderCl {
             quote_id: qid,
             keyset_id: kid,
             amount: output_amount,
+            reclaim: None,
+        };
+        let response = wire_clowder::MintOnchainResponse { signatures };
+        let response = self.nats.mint_onchain(request, response).await?;
+        Ok(response.signatures)
+    }
+
+    async fn reclaim_onchain(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        reclaim: wire_clowder::MintOnchainReclaim,
+        signatures: Vec<cashu::BlindSignature>,
+    ) -> Result<Vec<cashu::BlindSignature>> {
+        let output_amount = signatures
+            .iter()
+            .fold(0u64, |acc, sig| acc + sig.amount.to_u64());
+        let request = wire_clowder::MintOnchainRequest {
+            quote_id: qid,
+            keyset_id: kid,
+            amount: output_amount,
+            reclaim: Some(Box::new(reclaim)),
         };
         let response = wire_clowder::MintOnchainResponse { signatures };
         let response = self.nats.mint_onchain(request, response).await?;

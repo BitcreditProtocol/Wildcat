@@ -60,11 +60,33 @@ pub trait ClowderClient: Send + Sync {
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Option<bitcoin::Amount>>;
+    async fn verify_onchain_mint_reclaim(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
     ) -> Result<bitcoin::Amount>;
+    async fn mint_deposits(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Vec<wire_mint::OnchainMintDeposit>>;
+    fn min_confirmations(&self) -> u32;
     async fn mint_onchain(
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        signatures: Vec<cashu::BlindSignature>,
+    ) -> Result<Vec<cashu::BlindSignature>>;
+    async fn reclaim_onchain(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        reclaim: wire_clowder::MintOnchainReclaim,
         signatures: Vec<cashu::BlindSignature>,
     ) -> Result<Vec<cashu::BlindSignature>>;
     async fn sign_onchain_mint_response(
@@ -131,6 +153,7 @@ pub struct MintOperation {
     pub recipient: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     pub target: bitcoin::Amount,
     pub expiry: TStamp,
+    pub wallet_key: Option<cashu::PublicKey>,
     pub status: MintStatus,
 }
 
@@ -204,8 +227,7 @@ pub trait Repository: Send + Sync {
     async fn store_mintop(&self, op: MintOperation) -> Result<()>;
     async fn load_mintop(&self, qid: Uuid) -> Result<MintOperation>;
     async fn update_mintop_status(&self, qid: Uuid, status: MintStatus) -> Result<()>;
-    // automatic update of status to `Expired` using `now` timestamp
-    async fn list_pending_mintops(&self, now: TStamp) -> Result<Vec<Uuid>>;
+    async fn list_pending_mintops(&self) -> Result<Vec<Uuid>>;
     async fn store_meltop(&self, op: MeltOperation, now: TStamp) -> Result<()>;
     async fn load_meltop(&self, qid: Uuid) -> Result<MeltOperation>;
     async fn update_meltop_status(&self, qid: Uuid, status: MeltStatus) -> Result<()>;

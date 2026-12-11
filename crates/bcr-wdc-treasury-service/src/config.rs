@@ -31,8 +31,14 @@ pub struct Onchain {
     pub min_confirmations: u32,
     pub melt_fee_ppk: u64,
     pub min_mint_threshold: bitcoin::Amount,
+    #[serde(default = "default_mint_reclaim_fee")]
+    pub mint_reclaim_fee: bitcoin::Amount,
     #[serde(default = "default_min_feerate_sat_per_vb")]
     pub min_feerate_sat_per_vb: f64,
+}
+
+fn default_mint_reclaim_fee() -> bitcoin::Amount {
+    bitcoin::Amount::from_sat(100)
 }
 
 fn default_min_feerate_sat_per_vb() -> f64 {

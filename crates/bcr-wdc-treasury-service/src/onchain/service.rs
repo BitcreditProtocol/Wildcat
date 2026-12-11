@@ -8,8 +8,12 @@ use std::{
 use bcr_common::{
     cashu::{self, ProofsMethods},
     client::admin::treasury::SUError,
+    core::mint::{issued, quote_id},
     ecash,
-    wire::{attestation as wire_attestation, melt as wire_melt, mint as wire_mint},
+    wire::{
+        attestation as wire_attestation, clowder as wire_clowder, melt as wire_melt,
+        mint as wire_mint,
+    },
 };
 use bitcoin::secp256k1::PublicKey;
 use uuid::Uuid;
@@ -32,6 +36,7 @@ pub struct Service {
     pub melt_quote_expiry: time::Duration,
     pub mint_quote_expiry: time::Duration,
     pub min_mint_threshold: bitcoin::Amount,
+    pub mint_reclaim_fee: bitcoin::Amount,
     pub melt_fee_ppk: u64,
     pub min_feerate_sat_per_vb: f64,
     pub alpha_id: PublicKey,
@@ -74,14 +79,20 @@ impl Service {
             .collect();
         bcr_wdc_utils::signatures::basic_blinds_checks(&blinds)
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
-        let qid = Uuid::new_v4();
+        let qid = quote_id(&request.wallet_key);
         let blinds_camount = request
             .blinded_messages
             .iter()
             .fold(cashu::Amount::ZERO, |total, b| total + b.amount);
         let blinds_amount = bitcoin::Amount::from_sat(blinds_camount.into());
-        if blinds_amount < self.min_mint_threshold {
+        let target = request.amount.unwrap_or(blinds_amount);
+        if target < self.min_mint_threshold {
             return Err(Error::InvalidInput(String::from("mint amount too low")));
+        }
+        if target > blinds_amount {
+            return Err(Error::InvalidInput(String::from(
+                "mint amount exceeds the blinded messages",
+            )));
         }
         let kid = self.wdc.get_active_keyset().await?;
         let same_kid = request.blinded_messages.iter().all(|b| b.keyset_id == kid);
@@ -96,7 +107,7 @@ impl Service {
         let body = wire_mint::OnchainMintQuoteResponseBodyV1 {
             quote: qid,
             address: address.to_string(),
-            payment_amount: bitcoin::Amount::from_sat(blinds_camount.into()),
+            payment_amount: target,
             blinded_messages: request.blinded_messages.clone(),
             expiry: expiry.unix_timestamp().max(0) as u64,
             wallet_key: request.wallet_key,
@@ -106,9 +117,10 @@ impl Service {
         let mintop = MintOperation {
             qid,
             kid,
-            target: blinds_amount,
+            target,
             recipient: address.as_unchecked().clone(),
             expiry,
+            wallet_key: Some(cashu::PublicKey::from(request.wallet_key)),
             status: MintStatus::Pending {
                 blinds: request.blinded_messages,
             },
@@ -423,6 +435,101 @@ impl Service {
         let signatures = self.clowder_cl.fetch_mint_signatures(qid, mint_id).await?;
         Ok(signatures)
     }
+
+    pub async fn onchain_mint_quote_status(
+        &self,
+        qid: Uuid,
+    ) -> Result<wire_mint::OnchainMintQuoteStatusResponse> {
+        let op = self.repo.load_mintop(qid).await?;
+        let deposits = self
+            .clowder_cl
+            .mint_deposits(op.qid, op.kid, op.target, op.expiry)
+            .await?;
+        let state = match op.status {
+            MintStatus::Pending { .. } => wire_mint::OnchainMintQuoteState::Open,
+            MintStatus::Paid { .. } => wire_mint::OnchainMintQuoteState::Minted,
+            MintStatus::Expired => wire_mint::OnchainMintQuoteState::Expired,
+        };
+        let uncredited = match state {
+            wire_mint::OnchainMintQuoteState::Open => bitcoin::Amount::ZERO,
+            _ => {
+                self.clowder_cl
+                    .verify_onchain_mint_reclaim(op.qid, op.kid)
+                    .await?
+            }
+        };
+        Ok(wire_mint::OnchainMintQuoteStatusResponse {
+            state,
+            payment_amount: op.target,
+            expiry: op.expiry.unix_timestamp().max(0) as u64,
+            deposits,
+            uncredited,
+        })
+    }
+
+    pub fn onchain_mint_config(&self) -> wire_mint::OnchainMintConfigResponse {
+        wire_mint::OnchainMintConfigResponse {
+            min_mint_threshold: self.min_mint_threshold,
+            mint_quote_expiry_seconds: self.mint_quote_expiry.whole_seconds().max(0) as u64,
+            min_confirmations: self.clowder_cl.min_confirmations(),
+            reclaim_fee: self.mint_reclaim_fee,
+        }
+    }
+
+    pub async fn reclaim_onchain_mint(
+        &self,
+        request: wire_mint::OnchainMintReclaimRequest,
+    ) -> Result<Vec<cashu::BlindSignature>> {
+        let blinds: Vec<ecash::BlindedMessage> =
+            request.outputs.iter().cloned().map(From::from).collect();
+        bcr_wdc_utils::signatures::basic_blinds_checks(&blinds)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let _claim = MeltClaim::acquire(&self.melts_in_flight, request.quote)?;
+        let op = self.repo.load_mintop(request.quote).await?;
+        let Some(wallet_key) = op
+            .wallet_key
+            .filter(|key| quote_id(key) == op.qid && request.verify_signature(key))
+        else {
+            return Err(Error::InvalidInput(String::from("invalid signature")));
+        };
+        if matches!(op.status, MintStatus::Pending { .. }) {
+            return Err(Error::InvalidInput(String::from(
+                "mint quote is not settled",
+            )));
+        }
+        let kid = self.wdc.get_active_keyset().await?;
+        let same_kid = request.outputs.iter().all(|b| b.keyset_id == kid);
+        if !same_kid {
+            return Err(Error::InvalidInput(String::from("invalid keyset id")));
+        }
+        let uncredited = self
+            .clowder_cl
+            .verify_onchain_mint_reclaim(op.qid, op.kid)
+            .await?;
+        let amount = uncredited
+            .checked_sub(self.mint_reclaim_fee)
+            .unwrap_or_default();
+        let issued: Vec<_> = issued(&request.outputs, |b| b.amount.to_u64(), amount.to_sat())
+            .into_iter()
+            .cloned()
+            .collect();
+        if issued.is_empty() {
+            return Err(Error::InvalidInput(String::from("nothing to reclaim")));
+        }
+        let reclaimed = issued.iter().fold(self.mint_reclaim_fee, |reclaimed, b| {
+            reclaimed + bitcoin::Amount::from_sat(b.amount.to_u64())
+        });
+        let signatures = self.wdc.sign(issued).await?;
+        let reclaim = wire_clowder::MintOnchainReclaim {
+            amount: reclaimed.to_sat(),
+            wallet_key: *wallet_key,
+            outputs: request.outputs,
+            signature: request.signature,
+        };
+        self.clowder_cl
+            .reclaim_onchain(op.qid, kid, reclaim, signatures)
+            .await
+    }
 }
 
 fn min_network_fee(tx_vsize: u64, feerate_sat_per_vb: f64) -> bitcoin::Amount {
@@ -566,6 +673,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -580,11 +688,246 @@ mod tests {
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages: blinds,
             wallet_key: core::generate_random_keypair().public_key(),
+            amount: None,
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quote_status_lists_the_deposits_and_what_a_settled_quote_can_reclaim() {
+        for (status, state, uncredited) in [
+            (
+                MintStatus::Pending { blinds: vec![] },
+                wire_mint::OnchainMintQuoteState::Open,
+                0,
+            ),
+            (
+                MintStatus::Paid { signatures: vec![] },
+                wire_mint::OnchainMintQuoteState::Minted,
+                7,
+            ),
+            (
+                MintStatus::Expired,
+                wire_mint::OnchainMintQuoteState::Expired,
+                7,
+            ),
+        ] {
+            let mut repo = MockRepository::new();
+            let mut clowder = MockClowderClient::new();
+            let (_, keyset) = core_tests::generate_random_ecash_keyset();
+            let op = MintOperation {
+                qid: Uuid::new_v4(),
+                kid: keyset.id.into(),
+                recipient: bitcoin::Address::from_str("1BwBExCU5qfkt1G7rqX8zDkKhhGe2p9Fdb")
+                    .unwrap(),
+                target: bitcoin::Amount::from_sat(5),
+                expiry: time::OffsetDateTime::now_utc(),
+                wallet_key: None,
+                status,
+            };
+            let qid = op.qid;
+            repo.expect_load_mintop().returning(move |_| Ok(op.clone()));
+            let deposit = wire_mint::OnchainMintDeposit {
+                txid: bitcoin::Txid::from_byte_array([1; 32]),
+                amount: bitcoin::Amount::from_sat(12),
+                confirmations: 2,
+                counted: true,
+            };
+            let listed = deposit.clone();
+            clowder
+                .expect_mint_deposits()
+                .returning(move |_, _, _, _| Ok(vec![listed.clone()]));
+            clowder
+                .expect_verify_onchain_mint_reclaim()
+                .times(usize::from(uncredited > 0))
+                .returning(|_, _| Ok(bitcoin::Amount::from_sat(7)));
+            let service = Service {
+                wdc: Arc::new(MockWildcatClient::new()),
+                repo: Arc::new(repo),
+                clowder_cl: Arc::new(clowder),
+                melt_quote_expiry: time::Duration::seconds(3600),
+                mint_quote_expiry: time::Duration::seconds(3600),
+                min_mint_threshold: bitcoin::Amount::ZERO,
+                mint_reclaim_fee: bitcoin::Amount::ZERO,
+                melt_fee_ppk: 10,
+                min_feerate_sat_per_vb: 1.0,
+                alpha_id: core::generate_random_keypair().public_key(),
+                melts_in_flight: Default::default(),
+            };
+            let status = service.onchain_mint_quote_status(qid).await.unwrap();
+            assert_eq!(status.state, state);
+            assert_eq!(status.deposits, [deposit]);
+            assert_eq!(status.uncredited.to_sat(), uncredited);
+        }
+    }
+
+    #[tokio::test]
+    async fn reclaim_credits_what_it_issues_plus_the_fee_to_the_quote_wallet() {
+        let mut wdc = MockWildcatClient::new();
+        let mut repo = MockRepository::new();
+        let mut clowder = MockClowderClient::new();
+        let (info, keyset) = core_tests::generate_random_ecash_keyset();
+        let wallet = core::generate_random_keypair();
+        let wallet_key = wallet.public_key();
+        let op = MintOperation {
+            qid: quote_id(&wallet_key),
+            kid: keyset.id.into(),
+            recipient: bitcoin::Address::from_str("1BwBExCU5qfkt1G7rqX8zDkKhhGe2p9Fdb").unwrap(),
+            target: bitcoin::Amount::from_sat(5),
+            expiry: time::OffsetDateTime::now_utc(),
+            wallet_key: Some(wallet.public_key().into()),
+            status: MintStatus::Paid { signatures: vec![] },
+        };
+        let qid = op.qid;
+        repo.expect_load_mintop().returning(move |_| Ok(op.clone()));
+        wdc.expect_get_active_keyset()
+            .returning(move || Ok(info.id.into()));
+        clowder
+            .expect_verify_onchain_mint_reclaim()
+            .returning(|_, _| Ok(bitcoin::Amount::from_sat(16)));
+        wdc.expect_sign()
+            .withf(|blinds| blinds.iter().map(|b| b.amount.to_u64()).eq([1, 2, 8]))
+            .times(1)
+            .returning(|_| Ok(vec![]));
+        clowder
+            .expect_reclaim_onchain()
+            .withf(move |_, _, reclaim, _| {
+                reclaim.amount == 14
+                    && reclaim.wallet_key == wallet_key
+                    && reclaim.outputs.len() == 3
+            })
+            .times(1)
+            .returning(|_, _, _, signatures| Ok(signatures));
+        let service = Service {
+            wdc: Arc::new(wdc),
+            repo: Arc::new(repo),
+            clowder_cl: Arc::new(clowder),
+            melt_quote_expiry: time::Duration::seconds(3600),
+            mint_quote_expiry: time::Duration::seconds(3600),
+            min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::from_sat(3),
+            melt_fee_ppk: 10,
+            min_feerate_sat_per_vb: 1.0,
+            alpha_id: core::generate_random_keypair().public_key(),
+            melts_in_flight: Default::default(),
+        };
+        let amounts = [1u64, 2, 8].map(Amount::from);
+        let blinds: Vec<_> = signatures_test::generate_blinds(keyset.id.into(), &amounts)
+            .into_iter()
+            .map(|b| b.0)
+            .map(cashu::BlindedMessage::from)
+            .collect();
+        let request = wire_mint::OnchainMintReclaimRequest::new(qid, blinds.clone(), &wallet);
+        service.reclaim_onchain_mint(request).await.unwrap();
+        let stranger = core::generate_random_keypair();
+        let request = wire_mint::OnchainMintReclaimRequest::new(qid, blinds, &stranger);
+        service.reclaim_onchain_mint(request).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn reclaim_refuses_a_quote_id_that_does_not_commit_to_the_wallet_key() {
+        let mut repo = MockRepository::new();
+        let (_, keyset) = core_tests::generate_random_ecash_keyset();
+        let wallet = core::generate_random_keypair();
+        let op = MintOperation {
+            qid: Uuid::new_v4(),
+            kid: keyset.id.into(),
+            recipient: bitcoin::Address::from_str("1BwBExCU5qfkt1G7rqX8zDkKhhGe2p9Fdb").unwrap(),
+            target: bitcoin::Amount::from_sat(5),
+            expiry: time::OffsetDateTime::now_utc(),
+            wallet_key: Some(wallet.public_key().into()),
+            status: MintStatus::Paid { signatures: vec![] },
+        };
+        let qid = op.qid;
+        repo.expect_load_mintop().returning(move |_| Ok(op.clone()));
+        let service = Service {
+            wdc: Arc::new(MockWildcatClient::new()),
+            repo: Arc::new(repo),
+            clowder_cl: Arc::new(MockClowderClient::new()),
+            melt_quote_expiry: time::Duration::seconds(3600),
+            mint_quote_expiry: time::Duration::seconds(3600),
+            min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
+            melt_fee_ppk: 10,
+            min_feerate_sat_per_vb: 1.0,
+            alpha_id: core::generate_random_keypair().public_key(),
+            melts_in_flight: Default::default(),
+        };
+        let request = wire_mint::OnchainMintReclaimRequest::new(qid, vec![], &wallet);
+        service.reclaim_onchain_mint(request).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn new_onchain_mintop_named_amount_is_the_payment_amount() {
+        let mut wdc = MockWildcatClient::new();
+        let mut repo = MockRepository::new();
+        let mut clowder = MockClowderClient::new();
+        let (info, keyset) = core_tests::generate_random_ecash_keyset();
+        let named = bitcoin::Amount::from_sat(5);
+        wdc.expect_get_active_keyset()
+            .times(1)
+            .returning(move || Ok(info.id.into()));
+        clowder
+            .expect_request_onchain_mint_address()
+            .times(1)
+            .returning(|_, _| {
+                Ok(
+                    bitcoin::Address::from_str("1BwBExCU5qfkt1G7rqX8zDkKhhGe2p9Fdb")
+                        .unwrap()
+                        .assume_checked(),
+                )
+            });
+        repo.expect_store_mintop()
+            .withf(move |op| {
+                op.target == named && op.wallet_key.is_some_and(|key| op.qid == quote_id(&key))
+            })
+            .times(1)
+            .returning(|_| Ok(()));
+        clowder
+            .expect_sign_onchain_mint_response()
+            .withf(move |body| body.payment_amount == named)
+            .times(1)
+            .returning(|_| {
+                let signature =
+                    bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap();
+                Ok((String::new(), signature))
+            });
+        let service = Service {
+            wdc: Arc::new(wdc),
+            repo: Arc::new(repo),
+            clowder_cl: Arc::new(clowder),
+            melt_quote_expiry: time::Duration::seconds(3600),
+            mint_quote_expiry: time::Duration::seconds(3600),
+            min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
+            melt_fee_ppk: 10,
+            min_feerate_sat_per_vb: 1.0,
+            alpha_id: core::generate_random_keypair().public_key(),
+            melts_in_flight: Default::default(),
+        };
+        let blinds: Vec<_> =
+            signatures_test::generate_blinds(keyset.id.into(), &[Amount::from(8_u64)])
+                .into_iter()
+                .map(|b| b.0)
+                .map(cashu::BlindedMessage::from)
+                .collect();
+        let mut request = wire_mint::OnchainMintQuoteRequest {
+            blinded_messages: blinds,
+            wallet_key: core::generate_random_keypair().public_key(),
+            amount: Some(named),
+        };
+        service
+            .create_onchain_mint_quote(request.clone(), time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        request.amount = Some(bitcoin::Amount::from_sat(9));
+        service
+            .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
@@ -599,6 +942,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::from_sat(1000),
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -614,6 +958,7 @@ mod tests {
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages: blinds,
             wallet_key: core::generate_random_keypair().public_key(),
+            amount: None,
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
@@ -690,6 +1035,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -772,6 +1118,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -873,6 +1220,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -936,6 +1284,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -973,6 +1322,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -1019,6 +1369,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -1042,6 +1393,7 @@ mod tests {
         let request = wire_mint::OnchainMintQuoteRequest {
             blinded_messages,
             wallet_key: core::generate_random_keypair().public_key(),
+            amount: None,
         };
         service
             .create_onchain_mint_quote(request, time::OffsetDateTime::now_utc())
@@ -1133,6 +1485,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
@@ -1185,6 +1538,7 @@ mod tests {
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
             min_mint_threshold: bitcoin::Amount::ZERO,
+            mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
