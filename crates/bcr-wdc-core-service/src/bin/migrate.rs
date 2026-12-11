@@ -160,6 +160,13 @@ async fn main() {
             .expect("Failed to list reserved ys from SurrealDB");
         let len = reserved_ys.len();
         for (y, deadline) in reserved_ys {
+            if sqlx_repository
+                .commitment_contains_inputs(&[y])
+                .await
+                .expect("Failed to check committed ys in PostgreSQL")
+            {
+                continue;
+            }
             if let Err(e) = sqlx_repository.ys_store(vec![y], deadline).await {
                 eprintln!("Failed to migrate reserved y {y}: {e}");
                 std::process::exit(1);
