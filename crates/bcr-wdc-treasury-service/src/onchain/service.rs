@@ -82,7 +82,7 @@ impl Service {
             .iter()
             .fold(cashu::Amount::ZERO, |total, b| total + b.amount);
         let blinds_amount = bitcoin::Amount::from_sat(blinds_camount.into());
-        let target = request.amount.unwrap_or(blinds_amount);
+        let target = request.amount.unwrap_or(self.min_mint_threshold);
         if target < self.min_mint_threshold {
             return Err(Error::InvalidInput(String::from("mint amount too low")));
         }
@@ -651,6 +651,7 @@ mod tests {
         repo.expect_store_mintop().times(1).returning(|_| Ok(()));
         clowder
             .expect_sign_onchain_mint_response()
+            .withf(|body| body.payment_amount == bitcoin::Amount::from_sat(3))
             .times(1)
             .returning(|_| {
                 let signature =
@@ -663,7 +664,7 @@ mod tests {
             clowder_cl: Arc::new(clowder),
             melt_quote_expiry: time::Duration::seconds(3600),
             mint_quote_expiry: time::Duration::seconds(3600),
-            min_mint_threshold: bitcoin::Amount::ZERO,
+            min_mint_threshold: bitcoin::Amount::from_sat(3),
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
             min_feerate_sat_per_vb: 1.0,
