@@ -7,13 +7,13 @@ use bcr_common::{
     client::ebill::Client as EbillClient,
     core::maturity,
     ecash,
-    wire::{keys as wire_keys, swap as wire_swap, treasury as wire_treasury},
+    wire::{keys as wire_keys, treasury as wire_treasury},
 };
 // ----- local imports
 use crate::{
     core, ebill,
     error::{Error, Result},
-    vault, ClowderClient,
+    onchain, vault, ClowderClient,
 };
 
 // ----- end imports
@@ -29,16 +29,6 @@ pub async fn new_keyset(
         .create(request.unit, now, expiration, request.fees_ppk)
         .await?;
     Ok(Json(kinfo.into()))
-}
-
-#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
-pub async fn recover_tokens(
-    State(ctrl): State<Arc<core::Service>>,
-    Json(request): Json<wire_swap::RecoverRequest>,
-) -> Result<Json<wire_swap::RecoverResponse>> {
-    let c_proofs: Vec<cashu::Proof> = request.proofs.into_iter().map(From::from).collect();
-    ctrl.recover(&c_proofs).await?;
-    Ok(Json(wire_swap::RecoverResponse {}))
 }
 
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(vault_srvc, core_srvc, clowder))]
@@ -102,6 +92,7 @@ pub async fn new_ebill_mintop(
         request.quote_id,
         request.kid.into(),
         cashu::PublicKey::from(request.pub_key),
+        request.amount,
         request.discounted,
         request.bill_id,
         now,
@@ -138,4 +129,31 @@ pub async fn list_ebill_mintops(
     let mint_ops = ctrl.list_mintops_for_kid(kid).await?;
     let response = mint_ops.into_iter().map(|mop| mop.uid).collect();
     Ok(Json(response))
+}
+
+fn convert_denied_meltop(mo: onchain::DeniedMeltOperation) -> wire_treasury::DeniedMeltOp {
+    wire_treasury::DeniedMeltOp {
+        id: mo.qid,
+        amount: mo.inputs,
+        created: mo.created,
+    }
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn list_denied_meltops(
+    State(ctrl): State<Arc<onchain::Service>>,
+) -> Result<Json<wire_treasury::DeniedMeltOperations>> {
+    let ops = ctrl.list_denied_meltops().await?;
+    let ops = ops.into_iter().map(convert_denied_meltop).collect();
+    let response = wire_treasury::DeniedMeltOperations { ops };
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn delete_denied_meltop(
+    State(ctrl): State<Arc<onchain::Service>>,
+    Path(qid): Path<uuid::Uuid>,
+) -> Result<()> {
+    ctrl.delete_denied_meltop(qid).await?;
+    Ok(())
 }

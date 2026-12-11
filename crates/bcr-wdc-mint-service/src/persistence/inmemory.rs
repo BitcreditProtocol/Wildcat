@@ -5,7 +5,11 @@ use std::{
 };
 // ----- extra library imports
 use async_trait::async_trait;
-use bcr_common::{cashu, client::admin::core::RNFError, ecash};
+use bcr_common::{
+    cashu,
+    client::admin::core::{BRError, RNFError},
+    ecash,
+};
 use bcr_wdc_utils::keys as keys_utils;
 use bitcoin::secp256k1::schnorr;
 use uuid::Uuid;
@@ -13,7 +17,7 @@ use uuid::Uuid;
 use crate::{
     ebill,
     error::{Error, Result},
-    persistence, vault, TStamp,
+    onchain, persistence, vault, TStamp,
 };
 
 // ----- end imports
@@ -255,14 +259,6 @@ impl persistence::Repository for Repository {
         Ok(())
     }
 
-    async fn proofs_remove(&self, tokens: &[cashu::PublicKey]) -> Result<()> {
-        let mut locked = self.proofs.write().unwrap();
-        for token in tokens {
-            locked.remove(token);
-        }
-        Ok(())
-    }
-
     async fn proofs_contains(&self, y: cashu::PublicKey) -> Result<Option<cashu::ProofState>> {
         let locked = self.proofs.read().unwrap();
         if locked.get(&y).is_some() {
@@ -497,5 +493,159 @@ impl ebill::Repository for EbillMintOpMap {
         }
         operation.minted = new;
         Ok(())
+    }
+}
+
+#[derive(Default, Debug)]
+struct OnChainOps {
+    mintops: HashMap<Uuid, onchain::MintOperation>,
+    meltops: HashMap<Uuid, onchain::MeltOperation>,
+    denied: HashMap<Uuid, onchain::DeniedMeltOperation>,
+}
+
+impl OnChainOps {
+    fn mark_expired(&mut self, now: TStamp) {
+        for op in self.mintops.values_mut() {
+            if op.expiry < now && !matches!(op.status, onchain::MintStatus::Expired) {
+                op.status = onchain::MintStatus::Expired;
+            }
+        }
+        for op in self.meltops.values_mut() {
+            if op.expiry < now && !matches!(op.status, onchain::MeltStatus::Expired) {
+                op.status = onchain::MeltStatus::Expired;
+            }
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct OnChainMap {
+    ops: Arc<Mutex<OnChainOps>>,
+}
+
+impl OnChainMap {
+    fn lock(&self) -> MutexGuard<'_, OnChainOps> {
+        self.ops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[async_trait]
+impl onchain::Repository for OnChainMap {
+    async fn store_mintop(&self, op: onchain::MintOperation) -> Result<()> {
+        let mut locked = self.lock();
+        if locked.mintops.contains_key(&op.qid) {
+            return Err(Error::InvalidInput(BRError::Generic(format!(
+                "mintop already exists {}",
+                op.qid
+            ))));
+        }
+        locked.mintops.insert(op.qid, op);
+        Ok(())
+    }
+
+    async fn load_mintop(&self, qid: Uuid) -> Result<onchain::MintOperation> {
+        self.lock()
+            .mintops
+            .get(&qid)
+            .cloned()
+            .ok_or(Error::ResourceNotFound(RNFError::Generic(qid.to_string())))
+    }
+
+    async fn update_mintop_status(&self, qid: Uuid, status: onchain::MintStatus) -> Result<()> {
+        if matches!(status, onchain::MintStatus::Pending { .. }) {
+            return Err(Error::InvalidInput(BRError::Generic(format!(
+                "Cannot update mintop {qid} to Pending status"
+            ))));
+        }
+        let mut locked = self.lock();
+        let op = locked
+            .mintops
+            .get_mut(&qid)
+            .ok_or(Error::ResourceNotFound(RNFError::Generic(qid.to_string())))?;
+        op.status = status;
+        Ok(())
+    }
+
+    async fn list_pending_mintops(&self, now: TStamp) -> Result<Vec<Uuid>> {
+        let mut locked = self.lock();
+        locked.mark_expired(now);
+        let pendings = locked
+            .mintops
+            .values()
+            .filter(|op| matches!(op.status, onchain::MintStatus::Pending { .. }))
+            .map(|op| op.qid)
+            .collect();
+        Ok(pendings)
+    }
+
+    async fn store_meltop(&self, op: onchain::MeltOperation, now: TStamp) -> Result<()> {
+        let mut locked = self.lock();
+        locked.mark_expired(now);
+        if locked.meltops.contains_key(&op.qid) {
+            return Err(Error::InvalidInput(BRError::Generic(String::from(
+                "meltop: inputs already locked in",
+            ))));
+        }
+        locked.meltops.insert(op.qid, op);
+        Ok(())
+    }
+
+    async fn load_meltop(&self, qid: Uuid) -> Result<onchain::MeltOperation> {
+        self.lock()
+            .meltops
+            .get(&qid)
+            .cloned()
+            .ok_or(Error::ResourceNotFound(RNFError::Generic(qid.to_string())))
+    }
+
+    async fn update_meltop_status(&self, qid: Uuid, status: onchain::MeltStatus) -> Result<()> {
+        if matches!(status, onchain::MeltStatus::Pending) {
+            return Err(Error::InvalidInput(BRError::Generic(format!(
+                "Cannot update meltop {qid} to Pending status"
+            ))));
+        }
+        let mut locked = self.lock();
+        let op = locked
+            .meltops
+            .get_mut(&qid)
+            .ok_or(Error::ResourceNotFound(RNFError::Generic(qid.to_string())))?;
+        op.status = status;
+        Ok(())
+    }
+
+    async fn list_pending_meltops(&self, now: TStamp) -> Result<Vec<Uuid>> {
+        let mut locked = self.lock();
+        locked.mark_expired(now);
+        let pendings = locked
+            .meltops
+            .values()
+            .filter(|op| matches!(op.status, onchain::MeltStatus::Pending))
+            .map(|op| op.qid)
+            .collect();
+        Ok(pendings)
+    }
+
+    async fn store_denied_meltop(&self, op: onchain::DeniedMeltOperation) -> Result<()> {
+        let mut locked = self.lock();
+        if locked.denied.contains_key(&op.qid) {
+            return Err(Error::InvalidInput(BRError::Generic(format!(
+                "denied meltop already exists {}",
+                op.qid
+            ))));
+        }
+        locked.denied.insert(op.qid, op);
+        Ok(())
+    }
+
+    async fn list_denied_meltops(&self) -> Result<Vec<onchain::DeniedMeltOperation>> {
+        Ok(self.lock().denied.values().cloned().collect())
+    }
+
+    async fn delete_denied_meltop(&self, qid: Uuid) -> Result<()> {
+        self.lock()
+            .denied
+            .remove(&qid)
+            .map(|_| ())
+            .ok_or(Error::ResourceNotFound(RNFError::Generic(qid.to_string())))
     }
 }
