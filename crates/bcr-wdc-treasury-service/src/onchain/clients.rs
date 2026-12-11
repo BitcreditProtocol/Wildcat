@@ -211,7 +211,7 @@ impl ClowderClient for ClowderCl {
         &self,
         qid: Uuid,
         kid: cashu::Id,
-        reclaimed: bitcoin::Amount,
+        reclaim: wire_clowder::MintOnchainReclaim,
         signatures: Vec<cashu::BlindSignature>,
     ) -> Result<Vec<cashu::BlindSignature>> {
         let output_amount = signatures
@@ -221,7 +221,7 @@ impl ClowderClient for ClowderCl {
             quote_id: qid,
             keyset_id: kid,
             amount: output_amount,
-            reclaim: Some(reclaimed.to_sat()),
+            reclaim: Some(Box::new(reclaim)),
         };
         let response = wire_clowder::MintOnchainResponse { signatures };
         let response = self.nats.mint_onchain(request, response).await?;

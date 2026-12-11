@@ -86,7 +86,7 @@ pub trait ClowderClient: Send + Sync {
         &self,
         qid: Uuid,
         kid: cashu::Id,
-        reclaimed: bitcoin::Amount,
+        reclaim: wire_clowder::MintOnchainReclaim,
         signatures: Vec<cashu::BlindSignature>,
     ) -> Result<Vec<cashu::BlindSignature>>;
     async fn sign_onchain_mint_response(
