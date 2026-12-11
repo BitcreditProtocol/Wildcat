@@ -38,7 +38,7 @@ pub struct Onchain {
 }
 
 fn default_mint_reclaim_fee() -> bitcoin::Amount {
-    bitcoin::Amount::from_sat(1000)
+    bitcoin::Amount::from_sat(100)
 }
 
 fn default_min_feerate_sat_per_vb() -> f64 {
