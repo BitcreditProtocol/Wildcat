@@ -3,31 +3,176 @@ use std::str::FromStr;
 // ----- extra library imports
 use anyhow::anyhow;
 use async_trait::async_trait;
-use bcr_common::core::{BillId, NodeId};
+use bcr_common::{
+    core::{amount, BillId, NodeId},
+    ecash,
+};
 use sqlx::{types::Json, PgPool, QueryBuilder};
 use strum::IntoDiscriminant;
 use uuid::Uuid;
 // ----- local imports
 use crate::{
     error::{Error, Result},
-    persistence::{self, DbBillInfo},
+    persistence::{self, DbBillIdentParticipant, DbBillParticipant},
     quotes, service, TStamp,
 };
 
 // ----- end imports
 
 // ///////////////////////////////////////////////////////////////////////// Versioned blob for quotes
+time::serde::format_description!(pub db_date, Date, "[year]-[month]-[day]");
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "version", content = "data")]
+// WARNING: keep `status` field in all blob versions, otherwise grep for jsonb_set in this file
 enum QuoteBlob {
     V1(QuoteBlobV1),
+    V2(QuoteBlobV2),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct QuoteBlobV1 {
-    bill: DbBillInfo,
+    bill: DbBillInfoV1,
     status: quotes::Status,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct QuoteBlobV2 {
+    bill: DbBillInfoV2,
+    status: quotes::Status,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DbBillInfoV1 {
+    pub id: String,
+    pub drawee: DbBillIdentParticipant,
+    pub drawer: DbBillIdentParticipant,
+    pub payee: DbBillParticipant,
+    pub endorsees: Vec<DbBillParticipant>,
+    pub current_holder: DbBillParticipant,
+    pub sum: u64,
+    #[serde(with = "db_date")]
+    pub maturity_date: time::Date,
+    pub file_urls: Vec<url::Url>,
+    pub shared_bill_data: String,
+}
+
+impl TryFrom<DbBillInfoV1> for quotes::BillInfo {
+    type Error = Error;
+
+    fn try_from(bill: DbBillInfoV1) -> Result<Self> {
+        let DbBillInfoV1 {
+            id,
+            drawee,
+            drawer,
+            payee,
+            endorsees,
+            current_holder,
+            sum,
+            maturity_date,
+            file_urls,
+            shared_bill_data,
+        } = bill;
+        let myself = Self {
+            id: BillId::from_str(&id).map_err(|e| Error::QuotesRepository(anyhow!(e)))?,
+            drawee: drawee.try_into()?,
+            drawer: drawer.try_into()?,
+            payee: payee.try_into()?,
+            endorsees: endorsees
+                .into_iter()
+                .map(|p| p.try_into())
+                .collect::<persistence::Result<Vec<_>>>()?,
+            current_holder: current_holder.try_into()?,
+            sum: amount::Amount {
+                amount: sum,
+                unit: ecash::DEFAULT_CURRENCY_UNIT,
+            },
+            maturity_date,
+            file_urls,
+            shared_bill_data,
+        };
+        Ok(myself)
+    }
+}
+
+/// [`DbBillInfo`] with the sum stored as an [`amount::Amount`]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DbBillInfoV2 {
+    id: String,
+    drawee: DbBillIdentParticipant,
+    drawer: DbBillIdentParticipant,
+    payee: DbBillParticipant,
+    endorsees: Vec<DbBillParticipant>,
+    current_holder: DbBillParticipant,
+    sum: amount::Amount,
+    #[serde(with = "persistence::db_date")]
+    maturity_date: time::Date,
+    file_urls: Vec<url::Url>,
+    shared_bill_data: String,
+}
+
+impl From<quotes::BillInfo> for DbBillInfoV2 {
+    fn from(bill: quotes::BillInfo) -> Self {
+        let quotes::BillInfo {
+            id,
+            drawee,
+            drawer,
+            payee,
+            endorsees,
+            current_holder,
+            sum,
+            maturity_date,
+            file_urls,
+            shared_bill_data,
+        } = bill;
+        Self {
+            id: id.to_string(),
+            drawee: DbBillIdentParticipant::from(drawee),
+            drawer: DbBillIdentParticipant::from(drawer),
+            payee: DbBillParticipant::from(payee),
+            endorsees: endorsees.into_iter().map(DbBillParticipant::from).collect(),
+            current_holder: DbBillParticipant::from(current_holder),
+            sum,
+            maturity_date,
+            file_urls,
+            shared_bill_data,
+        }
+    }
+}
+
+impl TryFrom<DbBillInfoV2> for quotes::BillInfo {
+    type Error = Error;
+
+    fn try_from(bill: DbBillInfoV2) -> Result<Self> {
+        let DbBillInfoV2 {
+            id,
+            drawee,
+            drawer,
+            payee,
+            endorsees,
+            current_holder,
+            sum,
+            maturity_date,
+            file_urls,
+            shared_bill_data,
+        } = bill;
+        let myself = Self {
+            id: BillId::from_str(&id).map_err(|e| Error::QuotesRepository(anyhow!(e)))?,
+            drawee: drawee.try_into()?,
+            drawer: drawer.try_into()?,
+            payee: payee.try_into()?,
+            endorsees: endorsees
+                .into_iter()
+                .map(|p| p.try_into())
+                .collect::<persistence::Result<Vec<_>>>()?,
+            current_holder: current_holder.try_into()?,
+            sum,
+            maturity_date,
+            file_urls,
+            shared_bill_data,
+        };
+        Ok(myself)
+    }
 }
 
 // ///////////////////////////////////////////////////////////////////////// QuoteRow
@@ -40,6 +185,7 @@ struct QuoteRow {
     pub maturity_date: time::Date,
     pub bill_id: String,
     pub bill_sum: i64,
+    pub bill_unit: String,
     pub bill_drawee_id: String,
     pub bill_drawer_id: String,
     pub bill_payer_id: String,
@@ -54,17 +200,18 @@ fn quote_to_row(quote: quotes::Quote) -> QuoteRow {
         bill,
         submitted,
     } = quote;
-    let bill = DbBillInfo::from(bill);
+    let bill = DbBillInfoV2::from(bill);
     let maturity_date = bill.maturity_date;
     let bill_id = bill.id.clone();
-    let bill_sum = i64::try_from(bill.sum).expect("21x10^14 satoshis fits in i64");
+    let bill_sum =
+        i64::try_from(bill.sum.amount).expect("bill sums are capped well below i64::MAX");
+    let bill_unit = bill.sum.unit.to_string();
     let bill_drawee_id = bill.drawee.node_id.clone();
     let bill_drawer_id = bill.drawer.node_id.clone();
     let bill_payer_id = bill.payee.node_id().to_owned();
     let bill_holder_id = bill.current_holder.node_id().to_owned();
     let status_d = status.discriminant().to_string();
-    let blob_v1 = QuoteBlobV1 { bill, status };
-    let blob = Json(QuoteBlob::V1(blob_v1));
+    let blob = Json(QuoteBlob::V2(QuoteBlobV2 { bill, status }));
     QuoteRow {
         qid: id,
         status: status_d,
@@ -72,6 +219,7 @@ fn quote_to_row(quote: quotes::Quote) -> QuoteRow {
         maturity_date,
         bill_id,
         bill_sum,
+        bill_unit,
         bill_drawee_id,
         bill_drawer_id,
         bill_payer_id,
@@ -82,11 +230,17 @@ fn quote_to_row(quote: quotes::Quote) -> QuoteRow {
 
 fn quote_from_row(row: QuoteRow) -> Result<quotes::Quote> {
     let (bill, status) = match row.blob.0 {
-        QuoteBlob::V1(blob_v1) => {
-            let QuoteBlobV1 { bill, status } = blob_v1;
-            (bill, status)
-        }
+        QuoteBlob::V1(QuoteBlobV1 { bill, status }) => (quotes::BillInfo::try_from(bill)?, status),
+        QuoteBlob::V2(QuoteBlobV2 { bill, status }) => (quotes::BillInfo::try_from(bill)?, status),
     };
+    if row.bill_unit != bill.sum.unit.to_string() {
+        tracing::error!(
+            "unit mismatch for {}: blob says {}, column says {}",
+            row.qid,
+            bill.sum.unit,
+            row.bill_unit,
+        );
+    }
     let expected_d = status.discriminant().to_string();
     if expected_d != row.status {
         tracing::error!(
@@ -97,7 +251,7 @@ fn quote_from_row(row: QuoteRow) -> Result<quotes::Quote> {
     }
     Ok(quotes::Quote {
         id: row.qid,
-        bill: quotes::BillInfo::try_from(bill)?,
+        bill: bill,
         status,
         submitted: row.submitted,
     })
@@ -152,7 +306,7 @@ impl DBQuotes {
             UPDATE quote_quotes
             SET status = $2,
                 blob = jsonb_set(blob, '{data,status}', $3, true)
-            WHERE qid = $1 AND status = $4 AND blob->>'version' = 'V1'
+            WHERE qid = $1 AND status = $4
             "#,
             id,
             new_disc,
@@ -178,7 +332,7 @@ impl persistence::Repository for DBQuotes {
         let row = sqlx::query_as!(
             QuoteRow,
             r#"
-            SELECT qid, status, submitted, maturity_date, bill_id, bill_sum,
+            SELECT qid, status, submitted, maturity_date, bill_id, bill_sum, bill_unit,
                    bill_drawee_id, bill_drawer_id, bill_payer_id, bill_holder_id, blob as "blob: Json<QuoteBlob>"
             FROM quote_quotes
             WHERE qid = $1
@@ -240,8 +394,9 @@ impl persistence::Repository for DBQuotes {
         filters: service::ListFilters,
         sort: Option<service::SortOrder>,
     ) -> Result<Vec<quotes::LightQuote>> {
-        let mut qb: QueryBuilder<'_, sqlx::Postgres> =
-            QueryBuilder::new("SELECT qid, status, bill_sum, maturity_date FROM quote_quotes");
+        let mut qb: QueryBuilder<'_, sqlx::Postgres> = QueryBuilder::new(
+            "SELECT qid, status, bill_sum, bill_unit, maturity_date FROM quote_quotes",
+        );
 
         let first = add_filter_statement(
             &mut qb,
@@ -300,7 +455,11 @@ impl persistence::Repository for DBQuotes {
                     id: r.qid,
                     status: quotes::StatusDiscriminants::from_str(&r.status)
                         .map_err(|e| Error::QuotesRepository(anyhow!(e)))?,
-                    sum: u64::try_from(r.bill_sum).expect("bill_sum always positive"),
+                    sum: amount::Amount {
+                        amount: u64::try_from(r.bill_sum).expect("bill_sum always positive"),
+                        unit: ecash::CurrencyUnit::from_str(&r.bill_unit)
+                            .map_err(|e| Error::QuotesRepository(anyhow!(e)))?,
+                    },
                     maturity_date: r.maturity_date,
                 })
             })
@@ -313,7 +472,7 @@ impl persistence::Repository for DBQuotes {
         let results = sqlx::query_as!(
             QuoteRow,
             r#"
-            SELECT qid, status, submitted, maturity_date, bill_id, bill_sum,
+            SELECT qid, status, submitted, maturity_date, bill_id, bill_sum, bill_unit,
                    bill_drawee_id, bill_drawer_id, bill_payer_id, bill_holder_id, blob as "blob: Json<QuoteBlob>"
             FROM quote_quotes
             WHERE bill_id = $1 AND bill_holder_id = $2
@@ -336,8 +495,9 @@ impl persistence::Repository for DBQuotes {
         let result = sqlx::query!(
             r#"
             INSERT INTO quote_quotes (qid, status, submitted, maturity_date, bill_id, bill_sum,
-                                bill_drawee_id, bill_drawer_id, bill_payer_id, bill_holder_id, blob)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                                bill_unit, bill_drawee_id, bill_drawer_id, bill_payer_id,
+                                bill_holder_id, blob)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (qid) DO NOTHING
             "#,
             row.qid,
@@ -346,6 +506,7 @@ impl persistence::Repository for DBQuotes {
             row.maturity_date,
             row.bill_id,
             row.bill_sum,
+            row.bill_unit,
             row.bill_drawee_id,
             row.bill_drawer_id,
             row.bill_payer_id,
@@ -370,5 +531,6 @@ struct LightQuoteRow {
     qid: Uuid,
     status: String,
     bill_sum: i64,
+    bill_unit: String,
     maturity_date: time::Date,
 }

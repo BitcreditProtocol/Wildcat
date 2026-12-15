@@ -2,7 +2,10 @@
 // ----- extra library imports
 use anyhow::anyhow;
 use async_trait::async_trait;
-use bcr_common::core::{BillId, NodeId};
+use bcr_common::{
+    core::{amount, BillId, NodeId},
+    ecash,
+};
 use bcr_wdc_utils::surreal;
 use surrealdb::Result as SurrealResult;
 use surrealdb::{engine::any::Any, Surreal};
@@ -58,6 +61,9 @@ struct LightQuoteDBEntry {
     qid: uuid::Uuid,
     status: quotes::StatusDiscriminants,
     sum: u64,
+    /// records written before multi-currency support carry no unit: they are sat
+    #[serde(default)]
+    unit: Option<ecash::CurrencyUnit>,
     #[serde(with = "persistence::db_date")]
     maturity_date: time::Date,
     #[allow(dead_code)]
@@ -69,7 +75,10 @@ impl From<LightQuoteDBEntry> for quotes::LightQuote {
         Self {
             id: dbq.qid,
             status: dbq.status,
-            sum: dbq.sum,
+            sum: amount::Amount {
+                amount: dbq.sum,
+                unit: dbq.unit.unwrap_or_default(),
+            },
             maturity_date: dbq.maturity_date,
         }
     }
@@ -121,7 +130,7 @@ impl DBQuotes {
         sort: Option<SortOrder>,
     ) -> SurrealResult<Vec<LightQuoteDBEntry>> {
         let mut statement = String::from(
-            "SELECT qid, status.status as status, bill.sum AS sum, bill.maturity_date as maturity_date, submitted FROM type::table($table)",
+            "SELECT qid, status.status as status, bill.sum AS sum, bill.unit AS unit, bill.maturity_date as maturity_date, submitted FROM type::table($table)",
         );
 
         let mut first = true;
@@ -435,6 +444,39 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// records written before multi-currency support carry no `bill.unit`: they are sat
+    #[tokio::test]
+    async fn records_without_unit_read_as_sat() {
+        let db = init_db().await;
+        let mut bill = quotes::BillInfo::random();
+        bill.sum.amount = 4_200;
+        let quote = quotes::Quote {
+            id: Uuid::new_v4(),
+            bill,
+            submitted: TStamp::UNIX_EPOCH,
+            status: quotes::Status::Denied {
+                tstamp: TStamp::UNIX_EPOCH,
+            },
+        };
+        Repository::store(&db, quote.clone()).await.unwrap();
+        db.db
+            .query("UPDATE type::table($table) UNSET bill.unit")
+            .bind(("table", DBQuotes::TABLE))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let loaded = Repository::load(&db, quote.id).await.unwrap().unwrap();
+        assert_eq!(loaded.bill.sum.amount, 4_200);
+        assert_eq!(loaded.bill.sum.unit, ecash::DEFAULT_CURRENCY_UNIT);
+        let lights = Repository::list_light(&db, ListFilters::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].sum.unit, ecash::DEFAULT_CURRENCY_UNIT);
     }
 
     #[tokio::test]
