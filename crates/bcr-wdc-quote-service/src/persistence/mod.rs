@@ -4,7 +4,8 @@ use std::str::FromStr;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use bcr_common::{
-    core::{BillId, NodeId},
+    core::{amount, BillId, NodeId},
+    ecash,
     wire::{bill as wire_bill, contact as wire_contact, identity as wire_identity},
 };
 // ----- local modules
@@ -104,6 +105,8 @@ pub struct DbBillInfo {
     pub endorsees: Vec<DbBillParticipant>,
     pub current_holder: DbBillParticipant,
     pub sum: u64,
+    #[serde(default)]
+    pub unit: ecash::CurrencyUnit,
     #[serde(with = "db_date")]
     pub maturity_date: time::Date,
     pub file_urls: Vec<url::Url>,
@@ -292,7 +295,8 @@ impl From<quotes::BillInfo> for DbBillInfo {
             payee: DbBillParticipant::from(payee),
             endorsees: endorsees.into_iter().map(DbBillParticipant::from).collect(),
             current_holder: DbBillParticipant::from(current_holder),
-            sum,
+            sum: sum.amount,
+            unit: sum.unit,
             maturity_date,
             file_urls,
             shared_bill_data,
@@ -312,6 +316,7 @@ impl TryFrom<DbBillInfo> for quotes::BillInfo {
             endorsees,
             current_holder,
             sum,
+            unit,
             maturity_date,
             file_urls,
             shared_bill_data,
@@ -326,7 +331,7 @@ impl TryFrom<DbBillInfo> for quotes::BillInfo {
                 .map(wire_bill::BillParticipant::try_from)
                 .collect::<Result<Vec<_>>>()?,
             current_holder: wire_bill::BillParticipant::try_from(current_holder)?,
-            sum,
+            sum: amount::Amount { amount: sum, unit },
             maturity_date,
             file_urls,
             shared_bill_data,
@@ -339,7 +344,7 @@ mod tests {
     use super::*;
     use crate::{quotes, service, TStamp};
     use bcr_common::{
-        core_tests, wire::bill as wire_bill, wire_tests::random_identity_public_data,
+        core_tests, ecash, wire::bill as wire_bill, wire_tests::random_identity_public_data,
     };
     use bcr_wdc_utils::surreal as surreal_config;
     use uuid::Uuid;
@@ -375,7 +380,7 @@ mod tests {
         quotes::Status::Offered {
             keyset_id: core_tests::generate_random_ecash_keyset().0.id.into(),
             ttl: TStamp::UNIX_EPOCH,
-            discounted: quote.bill.sum,
+            discounted: quote.bill.sum.amount,
             wallet_pubkey: bcr_common::core::generate_random_keypair()
                 .public_key()
                 .into(),
@@ -414,6 +419,43 @@ mod tests {
         assert!(res.is_ok());
         let updated = db.load(quote.id).await.unwrap().unwrap();
         assert!(matches!(updated.status, quotes::Status::Offered { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_bill_unit_roundtrip() {
+        let db = init_inmemory_db();
+        bill_unit_roundtrip(db).await;
+        let db = init_surreal_db().await;
+        bill_unit_roundtrip(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_bill_unit_roundtrip_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBQuotes::from_pool(pool);
+        bill_unit_roundtrip(db).await;
+    }
+    async fn bill_unit_roundtrip(db: impl Repository) {
+        let eur = ecash::CurrencyUnit::new("eur").unwrap();
+        let mut quote = pending_quote();
+        quote.bill.sum = amount::Amount {
+            amount: 150_000,
+            unit: eur,
+        };
+        db.store(quote.clone()).await.unwrap();
+        db.update_status_if_pending(quote.id, offered_status(&quote))
+            .await
+            .unwrap();
+
+        let loaded = db.load(quote.id).await.unwrap().unwrap();
+        assert_eq!(loaded.bill.sum, quote.bill.sum);
+        assert!(matches!(loaded.status, quotes::Status::Offered { .. }));
+
+        let lights = db
+            .list_light(service::ListFilters::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].sum, quote.bill.sum);
     }
 
     #[tokio::test]
@@ -849,7 +891,10 @@ mod tests {
             payee: wire_bill::BillParticipant::Ident(random_identity_public_data().1),
             endorsees: vec![holder.clone()],
             current_holder: holder,
-            sum: 1000,
+            sum: amount::Amount {
+                amount: 1000,
+                unit: ecash::DEFAULT_CURRENCY_UNIT,
+            },
             maturity_date: time::macros::date!(2021 - 01 - 01),
             file_urls: vec![url::Url::parse("https://example.com/f.pdf").unwrap()],
             shared_bill_data: String::from("sharedbilldata"),
@@ -900,7 +945,9 @@ mod tests {
         let encoded = serde_json::to_value(DbBillInfo::from(bill.clone())).unwrap();
 
         assert_eq!(encoded["id"], serde_json::json!(bill.id.to_string()));
+        // the sum stays a bare integer, its unit sits beside it
         assert_eq!(encoded["sum"], serde_json::json!(1000));
+        assert_eq!(encoded["unit"], serde_json::json!("sat"));
         assert_eq!(encoded["maturity_date"], serde_json::json!("2021-01-01"));
         assert_eq!(
             encoded["file_urls"],
@@ -937,6 +984,23 @@ mod tests {
         assert!(encoded["payee"].get("Ident").is_some());
         assert!(encoded["current_holder"].get("Anon").is_some());
         assert!(encoded["endorsees"][0].get("Anon").is_some());
+    }
+
+    /// records written before multi-currency support carry no `unit` and must read as sat
+    #[test]
+    fn db_billinfo_without_unit_reads_as_sat() {
+        let mut bill = full_billinfo();
+        bill.sum.unit = ecash::CurrencyUnit::new("eur").unwrap();
+        let mut encoded = serde_json::to_value(DbBillInfo::from(bill.clone())).unwrap();
+        assert_eq!(encoded["unit"], serde_json::json!("eur"));
+        let decoded: DbBillInfo = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(quotes::BillInfo::try_from(decoded).unwrap().sum, bill.sum);
+
+        encoded.as_object_mut().unwrap().remove("unit");
+        let legacy: DbBillInfo = serde_json::from_value(encoded).unwrap();
+        let legacy = quotes::BillInfo::try_from(legacy).unwrap();
+        assert_eq!(legacy.sum.amount, 1000);
+        assert_eq!(legacy.sum.unit, ecash::DEFAULT_CURRENCY_UNIT);
     }
 
     // `quotes::Status` is stored as-is, but the SurrealQL `status.status` comparisons and
@@ -995,26 +1059,6 @@ mod tests {
         let random = quotes::BillInfo::random();
         let back = quotes::BillInfo::try_from(DbBillInfo::from(random.clone())).unwrap();
         assert_eq!(random, back);
-    }
-
-    // The DB types were introduced to freeze what `QuoteBlob::V1` already holds, which
-    // today is exactly the `bcr_common` wire encoding. If this test fails the wire types
-    // have drifted and the DB types are correctly holding the line: delete this test,
-    // do not "fix" the DB types to follow.
-    #[test]
-    fn db_encoding_matches_v1_wire_encoding() {
-        let bill = full_billinfo();
-        let wire_encoded = serde_json::to_value(&bill).unwrap();
-        // what we write is what the wire types used to write ...
-        assert_eq!(
-            serde_json::to_value(DbBillInfo::from(bill.clone())).unwrap(),
-            wire_encoded
-        );
-        // ... and what they used to write still reads back into the DB types
-        assert_eq!(
-            serde_json::from_value::<DbBillInfo>(wire_encoded).unwrap(),
-            DbBillInfo::from(bill)
-        );
     }
 
     #[::sqlx::test(migrations = "../../migrations")]
