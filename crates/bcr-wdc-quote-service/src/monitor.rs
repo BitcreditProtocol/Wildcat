@@ -143,7 +143,10 @@ mod tests {
             },
             submitted: time::OffsetDateTime::UNIX_EPOCH,
             bill: quotes::BillInfo {
-                sum: 2000,
+                sum: bcr_common::core::amount::Amount {
+                    amount: 2000,
+                    unit: bcr_common::ecash::DEFAULT_CURRENCY_UNIT,
+                },
                 ..quotes::BillInfo::random()
             },
         };

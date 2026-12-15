@@ -606,7 +606,7 @@ mod tests {
                 quote.id,
                 quotes::Status::MintingEnabled {
                     keyset_id: core_tests::generate_random_ecash_keyset().0.id.into(),
-                    discounted: quote.bill.sum,
+                    discounted: quote.bill.sum.amount,
                     wallet_pubkey: bcr_common::core::generate_random_keypair()
                         .public_key()
                         .into(),
