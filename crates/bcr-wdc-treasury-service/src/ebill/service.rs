@@ -1,7 +1,11 @@
 // ----- standard library imports
 // ----- extra library imports
 use bcr_common::{
-    cashu, client::clowder::ClowderClientError, core::BillId, ecash, wire::mint as wire_mint,
+    cashu,
+    client::clowder::ClowderClientError,
+    core::{amount, BillId},
+    ecash,
+    wire::mint as wire_mint,
 };
 use uuid::Uuid;
 // ----- local imports
@@ -241,9 +245,23 @@ impl Service {
     pub async fn request_to_pay_ebill(
         &self,
         bid: BillId,
-        amount: bitcoin::Amount,
+        rated: amount::RatedAmount,
         deadline: TStamp,
     ) -> Result<()> {
+        let bill_unit = self.wildcatcl.get_bill_unit(bid.clone()).await?;
+        if rated.unit() != bill_unit {
+            let msg = format!("bill {bid} {} != amount {}", bill_unit, rated.unit());
+            return Err(Error::InvalidInput(msg));
+        }
+        if rated.other_unit().to_string() != String::from("sat") {
+            let msg = format!("amount must be in sat, got {}", rated.other_unit());
+            return Err(Error::InvalidInput(msg));
+        }
+        let sats = rated
+            .convert(bcr_common::rust_decimal::RoundingStrategy::MidpointNearestEven)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        assert_eq!(sats.unit.to_string(), String::from("sat"));
+        let amount = bitcoin::Amount::from_sat(sats.amount);
         let (block_id, previous_block_hash) =
             self.wildcatcl.prepare_request_to_pay(bid.clone()).await?;
         let payment_address = self
@@ -265,7 +283,7 @@ impl Service {
 mod tests {
     use super::*;
     use crate::ebill::{MockClowderClient, MockRepository, MockVaultService, MockWildcatClient};
-    use bcr_common::{cashu, core_tests};
+    use bcr_common::{cashu, core::amount::ExchangeRate, core_tests, ecash::CurrencyUnit};
     use bcr_wdc_utils::signatures::test_utils as signatures_test;
     use mockall::predicate::eq;
 
