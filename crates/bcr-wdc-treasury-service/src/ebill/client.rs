@@ -156,7 +156,7 @@ impl ebill::WildcatClient for WildcatCl {
         let request = wire_bill::RequestToPayBitcreditBillPayload {
             bill_id,
             deadline,
-            currency: CoreClient::currency_unit().to_string(),
+            currency: CoreClient::currency_unit(),
             payment_address: payment_address.into_unchecked(),
         };
         let resp: wire_bill::RequestToPayBitcreditBillResponse =
@@ -167,6 +167,11 @@ impl ebill::WildcatClient for WildcatCl {
     async fn is_bill_paid(&self, bill_id: core::BillId) -> Result<bool> {
         let status = self.ebill.get_payment_status(bill_id).await?;
         Ok(status.payment_status.paid)
+    }
+
+    async fn get_bill_unit(&self, bill_id: core::BillId) -> Result<ecash::CurrencyUnit> {
+        let bill = self.ebill.get_bill(&bill_id).await?;
+        Ok(bill.data.sum.unit)
     }
 }
 

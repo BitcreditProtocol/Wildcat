@@ -59,6 +59,7 @@ pub trait WildcatClient: Send + Sync {
         payment_address: bitcoin::Address,
     ) -> Result<secp256k1::SecretKey>;
     async fn is_bill_paid(&self, bid: BillId) -> Result<bool>;
+    async fn get_bill_unit(&self, bid: BillId) -> Result<ecash::CurrencyUnit>;
 }
 
 #[cfg_attr(test, mockall::automock)]

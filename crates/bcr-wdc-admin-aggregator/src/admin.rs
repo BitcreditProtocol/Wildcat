@@ -206,11 +206,9 @@ pub async fn update_quote(
 
     let response = match req {
         wire_quotes::UpdateQuoteRequest::Deny => ctrl.quotes_cl.deny(qid).await,
-        wire_quotes::UpdateQuoteRequest::Offer {
-            discounted,
-            unit,
-            ttl,
-        } => ctrl.quotes_cl.offer(qid, discounted, unit, ttl).await,
+        wire_quotes::UpdateQuoteRequest::Offer { discounted, ttl } => {
+            ctrl.quotes_cl.offer(qid, discounted, ttl).await
+        }
     }?;
     Ok(Json(response))
 }
