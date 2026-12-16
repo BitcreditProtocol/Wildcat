@@ -528,18 +528,20 @@ impl persistence::Repository for Repository {
 
     async fn swap_finalize(
         &self,
-        proofs: Vec<cashu::Proof>,
+        c_proofs: Vec<cashu::Proof>,
         signatures: Vec<persistence::StoredSignature>,
         commitment: schnorr::Signature,
     ) -> Result<()> {
-        let mut proof_ys = Vec::with_capacity(proofs.len());
-        let mut proof_blobs = Vec::with_capacity(proofs.len());
-        for proof in proofs {
-            let y = proof
+        let mut proof_ys = Vec::with_capacity(c_proofs.len());
+        let mut proof_blobs = Vec::with_capacity(c_proofs.len());
+        for c_proof in c_proofs {
+            let y = c_proof
                 .y()
                 .map_err(|e| Error::ProofRepository(anyhow!(e)))?
                 .to_string();
-            let blob = serde_json::to_value(ProofBlob::V1(proof.into()))
+            let proof =
+                ecash::Proof::try_from(c_proof).map_err(|e| Error::ProofRepository(anyhow!(e)))?;
+            let blob = serde_json::to_value(ProofBlob::V1(proof))
                 .map_err(|e| Error::ProofRepository(anyhow!(e)))?;
             proof_ys.push(y);
             proof_blobs.push(blob);
@@ -675,20 +677,22 @@ impl persistence::Repository for Repository {
         .transpose()
     }
 
-    async fn proofs_insert(&self, tokens: Vec<cashu::Proof>) -> Result<()> {
+    async fn proofs_insert(&self, c_proofs: Vec<cashu::Proof>) -> Result<()> {
         const ERROR_MSG: &str = "proofs already spent";
-        if tokens.is_empty() {
+        if c_proofs.is_empty() {
             return Ok(());
         }
-        let mut y_strs = Vec::with_capacity(tokens.len());
-        let mut blob_values = Vec::with_capacity(tokens.len());
-        let mut unique_ys = HashSet::with_capacity(tokens.len());
-        for token in tokens {
-            let y = token
+        let mut y_strs = Vec::with_capacity(c_proofs.len());
+        let mut blob_values = Vec::with_capacity(c_proofs.len());
+        let mut unique_ys = HashSet::with_capacity(c_proofs.len());
+        for c_proof in c_proofs {
+            let y = c_proof
                 .y()
                 .map_err(|e| Error::ProofRepository(anyhow!(e)))?
                 .to_string();
-            let blob = ProofBlob::V1(token.into());
+            let proof =
+                ecash::Proof::try_from(c_proof).map_err(|e| Error::ProofRepository(anyhow!(e)))?;
+            let blob = ProofBlob::V1(proof);
             let blob_value =
                 serde_json::to_value(&blob).map_err(|e| Error::ProofRepository(anyhow!(e)))?;
             y_strs.push(y.clone());
@@ -757,7 +761,7 @@ impl persistence::Repository for Repository {
                 let state = cashu::ProofState {
                     y,
                     state: cashu::State::Spent,
-                    witness: proof.witness,
+                    witness: proof.witness.map(cashu::Witness::from),
                 };
                 Ok(Some(state))
             }
@@ -1038,12 +1042,13 @@ impl DBVault {
 
 #[async_trait]
 impl vault::Repository for DBVault {
-    async fn store_proofs(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
-        let mut y_strs = Vec::with_capacity(proofs.len());
-        let mut blob_values = Vec::with_capacity(proofs.len());
-        for proof in proofs {
-            let y = proof.y().map_err(|e| Error::DB(anyhow!(e)))?;
-            let blob = VaultProofBlob::V1(proof.into());
+    async fn store_proofs(&self, c_proofs: Vec<cashu::Proof>) -> Result<()> {
+        let mut y_strs = Vec::with_capacity(c_proofs.len());
+        let mut blob_values = Vec::with_capacity(c_proofs.len());
+        for c_proof in c_proofs {
+            let y = c_proof.y().map_err(|e| Error::DB(anyhow!(e)))?;
+            let proof = ecash::Proof::try_from(c_proof).map_err(|e| Error::DB(anyhow!(e)))?;
+            let blob = VaultProofBlob::V1(proof);
             let blob_value = serde_json::to_value(&blob).map_err(|e| Error::DB(anyhow!(e)))?;
             y_strs.push(y.to_string());
             blob_values.push(blob_value);
@@ -1341,7 +1346,12 @@ fn onchain_mintop_to_row(
     let status = op.status.discriminant();
     match op.status {
         onchain::MintStatus::Pending { blinds } => {
-            blob_v1.blinds = Some(blinds.into_iter().map(Into::into).collect());
+            let blinds = blinds
+                .into_iter()
+                .map(ecash::BlindedMessage::try_from)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::DB(anyhow!(e)))?;
+            blob_v1.blinds = Some(blinds);
         }
         onchain::MintStatus::Paid { signatures } => {
             blob_v1.signatures = Some(signatures.into_iter().map(Into::into).collect());
@@ -1859,7 +1869,8 @@ mod tests {
             .pop()
             .unwrap();
         let cashu_json = serde_json::to_value(&proof).unwrap();
-        let stored = serde_json::to_value(VaultProofBlob::V1(proof.clone().into())).unwrap();
+        let stored =
+            serde_json::to_value(VaultProofBlob::V1(proof.clone().try_into().unwrap())).unwrap();
         assert_eq!(stored["data"], cashu_json);
         let VaultProofBlob::V1(back) = serde_json::from_value(stored).unwrap();
         assert_eq!(cashu::Proof::from(back), proof);

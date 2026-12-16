@@ -36,14 +36,21 @@ impl foreign::KeysClient for CoreCl {
         let keyset = self.core.keys(kinfo.id.into()).await?;
         Ok(keyset)
     }
-    async fn sign(&self, blinds: &[cashu::BlindedMessage]) -> Result<Vec<cashu::BlindSignature>> {
-        let c_blinds: Vec<_> = blinds.iter().cloned().map(From::from).collect();
-        let signatures = self.core.sign(&c_blinds).await?;
+    async fn sign(&self, c_blinds: &[cashu::BlindedMessage]) -> Result<Vec<cashu::BlindSignature>> {
+        let blinds = c_blinds
+            .iter()
+            .cloned()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let signatures = self.core.sign(&blinds).await?;
         Ok(signatures.into_iter().map(From::from).collect())
     }
-    async fn burn(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
-        let c_proofs = proofs.into_iter().map(From::from).collect();
-        self.core.burn(c_proofs).await?;
+    async fn burn(&self, c_proofs: Vec<cashu::Proof>) -> Result<()> {
+        let proofs = c_proofs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.core.burn(proofs).await?;
         Ok(())
     }
     async fn proof_states(
@@ -259,11 +266,11 @@ pub struct MintClient {
 impl ForeignClient for MintClient {
     async fn prepare_swap_commitment_request(
         &self,
-        inputs: Vec<cashu::Proof>,
-        outputs: Vec<cashu::BlindedMessage>,
+        c_inputs: Vec<cashu::Proof>,
+        c_outputs: Vec<cashu::BlindedMessage>,
         now: TStamp,
     ) -> Result<wire_swap::SwapCommitmentRequest> {
-        let fps = inputs
+        let fps = c_inputs
             .iter()
             .cloned()
             .map(wire_keys::ProofFingerprint::try_from)
@@ -276,10 +283,13 @@ impl ForeignClient for MintClient {
                 inputs: fps.clone(),
             })
             .await?;
-        let c_outputs = outputs.into_iter().map(From::from).collect();
+        let outputs = c_outputs
+            .into_iter()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let request = bcr_common::client::mint::Client::prepare_swap_commitment_request(
             fps,
-            c_outputs,
+            outputs,
             expiry.unix_timestamp() as u64,
             self.my_pk,
             attestation,
@@ -305,8 +315,14 @@ impl ForeignClient for MintClient {
         c_outputs: Vec<cashu::BlindedMessage>,
         commitment: secp256k1::schnorr::Signature,
     ) -> Result<Vec<cashu::BlindSignature>> {
-        let inputs = c_inputs.into_iter().map(From::from).collect();
-        let outputs = c_outputs.into_iter().map(From::from).collect();
+        let inputs = c_inputs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let outputs = c_outputs
+            .into_iter()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let signatures = self.foreign_cl.swap(inputs, outputs, commitment).await?;
         let c_signatures = signatures.into_iter().map(From::from).collect();
         Ok(c_signatures)

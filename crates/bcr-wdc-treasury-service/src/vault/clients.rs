@@ -91,8 +91,8 @@ impl vault::WildcatClient for WildcatCl {
     }
     async fn swap(
         &self,
-        inputs: Vec<cashu::Proof>,
-        outputs: Vec<cashu::BlindedMessage>,
+        c_inputs: Vec<cashu::Proof>,
+        c_outputs: Vec<cashu::BlindedMessage>,
         now: TStamp,
     ) -> Result<Vec<cashu::BlindSignature>> {
         // betas attest and accept the swap only while they see this mint online
@@ -104,22 +104,32 @@ impl vault::WildcatClient for WildcatCl {
             );
             return Err(Error::ServiceUnavailable(SUError::Unknown));
         }
-        let fps = wire_attestation::project_to_fingerprints(&inputs)?;
+        let fps = wire_attestation::project_to_fingerprints(&c_inputs)?;
         let attestation = self.attest_issuance(fps.clone()).await?;
         let expiry = now + SWAP_COMMITMENT_EXPIRY;
         let (_, commitment) = self
             .core
             .commit_swap(
                 fps,
-                outputs.iter().cloned().map(From::from).collect(),
+                c_outputs
+                    .iter()
+                    .cloned()
+                    .map(ecash::BlindedMessage::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
                 expiry.unix_timestamp() as u64,
                 self.my_pk,
                 self.my_pk,
                 attestation,
             )
             .await?;
-        let inputs = inputs.into_iter().map(From::from).collect();
-        let outputs = outputs.into_iter().map(From::from).collect();
+        let inputs = c_inputs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let outputs = c_outputs
+            .into_iter()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let signatures = self.core.swap(inputs, outputs, commitment).await?;
         Ok(signatures.into_iter().map(From::from).collect())
     }

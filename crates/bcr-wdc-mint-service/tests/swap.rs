@@ -68,7 +68,11 @@ async fn swap() {
         )
         .await
         .unwrap();
-    let proofs: Vec<_> = c_proofs.iter().cloned().map(ecash::Proof::from).collect();
+    let proofs: Vec<_> = c_proofs
+        .iter()
+        .cloned()
+        .map(|p| ecash::Proof::try_from(p).unwrap())
+        .collect();
     client.swap(proofs, blinds, commitment).await.expect("swap");
 }
 
@@ -164,7 +168,7 @@ async fn swap_p2pk() {
     let blinds = c_blinds
         .iter()
         .cloned()
-        .map(ecash::BlindedMessage::from)
+        .map(|b| ecash::BlindedMessage::try_from(b).unwrap())
         .collect::<Vec<_>>();
     let (_, commitment) = client
         .commit_swap(
@@ -180,7 +184,7 @@ async fn swap_p2pk() {
     let correct_proofs: Vec<_> = c_correct_proofs
         .iter()
         .cloned()
-        .map(ecash::Proof::from)
+        .map(|p| ecash::Proof::try_from(p).unwrap())
         .collect();
     let res = client
         .swap(correct_proofs, blinds, commitment)

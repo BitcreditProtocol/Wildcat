@@ -256,7 +256,11 @@ pub struct TreasuryCl {
 #[async_trait]
 impl TreasuryService for TreasuryCl {
     async fn store_proofs(&self, c_proofs: Vec<cashu::Proof>) -> Result<()> {
-        let proofs: Vec<_> = c_proofs.into_iter().map(ecash::Proof::from).collect();
+        let proofs = c_proofs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Internal(format!("fee proofs conversion: {e}")))?;
         self.cl.fees_store_proofs(proofs).await?;
         Ok(())
     }

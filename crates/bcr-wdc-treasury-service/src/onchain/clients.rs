@@ -31,32 +31,48 @@ pub struct WildcatCl {
 
 #[async_trait]
 impl WildcatClient for WildcatCl {
-    async fn sign(&self, blinds: Vec<cashu::BlindedMessage>) -> Result<Vec<cashu::BlindSignature>> {
-        let c_blinds: Vec<_> = blinds.into_iter().map(From::from).collect();
-        let signatures = self.core_cl.sign(&c_blinds).await?;
+    async fn sign(
+        &self,
+        c_blinds: Vec<cashu::BlindedMessage>,
+    ) -> Result<Vec<cashu::BlindSignature>> {
+        let blinds = c_blinds
+            .into_iter()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let signatures = self.core_cl.sign(&blinds).await?;
         Ok(signatures.into_iter().map(From::from).collect())
     }
 
-    async fn burn(&self, inputs: Vec<cashu::Proof>) -> Result<()> {
-        let c_inputs = inputs.into_iter().map(From::from).collect();
-        self.core_cl.burn(c_inputs).await?;
+    async fn burn(&self, c_inputs: Vec<cashu::Proof>) -> Result<()> {
+        let inputs = c_inputs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.core_cl.burn(inputs).await?;
         Ok(())
     }
 
-    async fn recover(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
-        let c_proofs = proofs.into_iter().map(From::from).collect();
-        self.core_cl.recover(c_proofs).await?;
+    async fn recover(&self, c_proofs: Vec<cashu::Proof>) -> Result<()> {
+        let proofs = c_proofs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.core_cl.recover(proofs).await?;
         Ok(())
     }
 
-    async fn reserve_inputs(&self, inputs: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()> {
-        let c_inputs = inputs
+    async fn reserve_inputs(
+        &self,
+        c_inputs: Vec<cashu::PublicKey>,
+        deadline: TStamp,
+    ) -> Result<()> {
+        let inputs = c_inputs
             .iter()
             .map(|y| {
                 PublicKey::from_slice(&y.to_bytes()).expect("cashu::PublicKey <-> secp::PublicKey")
             })
             .collect();
-        self.core_cl.reserve(c_inputs, deadline).await?;
+        self.core_cl.reserve(inputs, deadline).await?;
         Ok(())
     }
 
@@ -91,9 +107,9 @@ impl WildcatClient for WildcatCl {
         Ok(())
     }
 
-    async fn verify_proofs(&self, ps: &[cashu::Proof]) -> Result<()> {
-        for p in ps {
-            let c_proof = ecash::Proof::from(p.clone());
+    async fn verify_proofs(&self, c_proofs: &[cashu::Proof]) -> Result<()> {
+        for c_proof in c_proofs {
+            let c_proof = ecash::Proof::try_from(c_proof.clone())?;
             self.core_cl.verify_proof(&c_proof).await?;
         }
         Ok(())

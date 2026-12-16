@@ -349,7 +349,10 @@ mod tests {
         core::signature::schnorr_verify_b64(&content, &commitment, &mint_kp.x_only_public_key().0)
             .unwrap();
 
-        let proofs: Vec<ecash::Proof> = c_proofs.into_iter().map(From::from).collect();
+        let proofs: Vec<ecash::Proof> = c_proofs
+            .into_iter()
+            .map(|x| ecash::Proof::try_from(x).unwrap())
+            .collect();
         controller
             .service
             .swap(proofs, blinds, commitment, now)
@@ -450,7 +453,11 @@ mod tests {
             .await
             .unwrap();
 
-        let proofs: Vec<ecash::Proof> = c_proofs.iter().cloned().map(From::from).collect();
+        let proofs: Vec<ecash::Proof> = c_proofs
+            .iter()
+            .cloned()
+            .map(|x| ecash::Proof::try_from(x).unwrap())
+            .collect();
         let res = controller
             .service
             .swap(proofs, blinds.clone(), commitment, now)
@@ -459,7 +466,10 @@ mod tests {
         for p in c_proofs.iter_mut() {
             let _ = p.sign_p2pk(p2pk_secret.clone());
         }
-        let proofs: Vec<ecash::Proof> = c_proofs.into_iter().map(From::from).collect();
+        let proofs: Vec<ecash::Proof> = c_proofs
+            .into_iter()
+            .map(|x| ecash::Proof::try_from(x).unwrap())
+            .collect();
         controller
             .service
             .swap(proofs, blinds, commitment, now)

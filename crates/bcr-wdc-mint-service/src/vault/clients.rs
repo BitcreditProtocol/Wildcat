@@ -101,8 +101,8 @@ impl vault::WildcatClient for WildcatCl {
     }
     async fn swap(
         &self,
-        inputs: Vec<cashu::Proof>,
-        outputs: Vec<cashu::BlindedMessage>,
+        c_inputs: Vec<cashu::Proof>,
+        c_outputs: Vec<cashu::BlindedMessage>,
         now: TStamp,
     ) -> Result<Vec<cashu::BlindSignature>> {
         // during the settlement window core only swaps beta-signed commitments: committing
@@ -119,7 +119,7 @@ impl vault::WildcatClient for WildcatCl {
             );
             return Err(Error::ServiceUnavailable);
         }
-        let fps = wire_attestation::project_to_fingerprints(&inputs)?;
+        let fps = wire_attestation::project_to_fingerprints(&c_inputs)?;
         let attestation = self.attest_issuance(fps.clone()).await?;
         let expiry = now + SWAP_COMMITMENT_EXPIRY;
         let request = wire_swap::SwapCommitmentRequest {
@@ -127,7 +127,12 @@ impl vault::WildcatClient for WildcatCl {
                 inputs: fps,
                 attestation,
             },
-            outputs: outputs.iter().cloned().map(From::from).collect(),
+            outputs: c_outputs
+                .iter()
+                .cloned()
+                .map(ecash::BlindedMessage::try_from)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| Error::Internal(format!("vault outputs conversion: {e}")))?,
             expiry: expiry.unix_timestamp() as u64,
             wallet_key: self.core.alpha_id,
         };
@@ -135,8 +140,16 @@ impl vault::WildcatClient for WildcatCl {
             .core
             .commit_to_swap_privileged(request, now, SignatureOwner::Alpha)
             .await?;
-        let inputs = inputs.into_iter().map(From::from).collect();
-        let outputs = outputs.into_iter().map(From::from).collect();
+        let inputs = c_inputs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::Internal(format!("vault inputs conversion: {e}")))?;
+        let outputs = c_outputs
+            .into_iter()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::Internal(format!("vault outputs conversion: {e}")))?;
         self.core
             .swap(&NoFees, inputs, outputs, commitment, now)
             .await

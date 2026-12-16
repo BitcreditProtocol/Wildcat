@@ -118,21 +118,31 @@ impl ebill::WildcatClient for WildcatCl {
         Ok(keyset)
     }
 
-    async fn sign(&self, blinds: &[cashu::BlindedMessage]) -> Result<Vec<cashu::BlindSignature>> {
-        let c_blinds: Vec<_> = blinds.iter().cloned().map(From::from).collect();
-        let res = self.core.sign(&c_blinds).await?;
+    async fn sign(&self, c_blinds: &[cashu::BlindedMessage]) -> Result<Vec<cashu::BlindSignature>> {
+        let blinds = c_blinds
+            .iter()
+            .cloned()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let res = self.core.sign(&blinds).await?;
         Ok(res.into_iter().map(From::from).collect())
     }
 
-    async fn burn(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
-        let c_proofs = proofs.into_iter().map(From::from).collect();
-        self.core.burn(c_proofs).await?;
+    async fn burn(&self, c_proofs: Vec<cashu::Proof>) -> Result<()> {
+        let proofs = c_proofs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.core.burn(proofs).await?;
         Ok(())
     }
 
-    async fn recover(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
-        let c_proofs = proofs.into_iter().map(From::from).collect();
-        self.core.recover(c_proofs).await?;
+    async fn recover(&self, c_proofs: Vec<cashu::Proof>) -> Result<()> {
+        let proofs = c_proofs
+            .into_iter()
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.core.recover(proofs).await?;
         Ok(())
     }
 

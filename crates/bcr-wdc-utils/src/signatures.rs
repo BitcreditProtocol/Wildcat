@@ -125,7 +125,9 @@ pub mod test_utils {
         let (b_, r) =
             cashu::dhke::blind_message(secret.as_bytes(), None).expect("cdk_dhke::blind_message");
         (
-            cashu::BlindedMessage::new(amount, kid.into(), b_).into(),
+            cashu::BlindedMessage::new(amount, kid.into(), b_)
+                .try_into()
+                .unwrap(),
             secret,
             r,
         )
@@ -223,7 +225,10 @@ mod tests {
             Err(ChecksError::InvalidAmount(_))
         ));
         let c_proofs = core_tests::generate_random_ecash_proofs(&keyset, &amounts);
-        let mut proofs: Vec<ecash::Proof> = c_proofs.into_iter().map(ecash::Proof::from).collect();
+        let mut proofs: Vec<ecash::Proof> = c_proofs
+            .into_iter()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect();
         proofs[0].amount = 0;
         assert!(matches!(
             basic_proofs_checks(&proofs),
@@ -245,7 +250,10 @@ mod tests {
             Err(ChecksError::NonUnique)
         ));
         let c_proofs = core_tests::generate_random_ecash_proofs(&keyset, &amounts);
-        let mut proofs: Vec<ecash::Proof> = c_proofs.into_iter().map(ecash::Proof::from).collect();
+        let mut proofs: Vec<ecash::Proof> = c_proofs
+            .into_iter()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect();
         proofs.push(proofs[0].clone());
         assert!(matches!(
             basic_proofs_checks(&proofs),

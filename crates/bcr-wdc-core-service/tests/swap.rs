@@ -68,7 +68,11 @@ async fn swap() {
         )
         .await
         .unwrap();
-    let proofs: Vec<_> = c_proofs.iter().cloned().map(ecash::Proof::from).collect();
+    let proofs: Vec<_> = c_proofs
+        .iter()
+        .cloned()
+        .map(|p| ecash::Proof::try_from(p).unwrap())
+        .collect();
     client.swap(proofs, blinds, commitment).await.expect("swap");
 }
 
@@ -161,7 +165,11 @@ async fn swap_p2pk() {
     let wallet_kp = core::generate_random_keypair();
     let expiry =
         (time::OffsetDateTime::now_utc() + time::Duration::minutes(2)).unix_timestamp() as u64;
-    let c_blinds = blinds.iter().cloned().map(From::from).collect::<Vec<_>>();
+    let c_blinds = blinds
+        .iter()
+        .cloned()
+        .map(|x| ecash::BlindedMessage::try_from(x).unwrap())
+        .collect::<Vec<_>>();
     let (_, commitment) = client
         .commit_swap(
             correct_fps.clone(),
@@ -176,7 +184,7 @@ async fn swap_p2pk() {
     let c_correct_proofs: Vec<_> = correct_proofs
         .iter()
         .cloned()
-        .map(ecash::Proof::from)
+        .map(|p| ecash::Proof::try_from(p).unwrap())
         .collect();
     let res = client
         .swap(c_correct_proofs, c_blinds, commitment)
