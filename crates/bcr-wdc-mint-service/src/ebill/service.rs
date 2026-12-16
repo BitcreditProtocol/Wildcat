@@ -94,8 +94,13 @@ impl Service {
         request: wire_mint::EbillMintRequest,
     ) -> Result<wire_mint::EbillMintResponse> {
         // basic checks
-        let blinds: Vec<ecash::BlindedMessage> =
-            request.outputs.iter().cloned().map(From::from).collect();
+        let blinds: Vec<_> = request
+            .outputs
+            .iter()
+            .cloned()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::InvalidInput(BRError::Generic(e.to_string())))?;
         bcr_wdc_utils::signatures::basic_blinds_checks(&blinds)
             .map_err(|e| Error::InvalidInput(BRError::Generic(e.to_string())))?;
         let output_amount = request.outputs.iter().fold(0u64, |acc, blind| {

@@ -1,6 +1,6 @@
 // ----- standard library imports
 // ----- extra library imports
-use bcr_common::{cashu, client::core::Client as CoreClient, core_tests};
+use bcr_common::{cashu, client::core::Client as CoreClient, core_tests, ecash};
 use bcr_wdc_utils::MintKeysEntry;
 // ----- local imports
 
@@ -36,7 +36,11 @@ async fn checkstate() {
     let amounts = vec![cashu::Amount::from(8_u64), cashu::Amount::from(16_u64)];
     let spent = core_tests::generate_random_ecash_proofs(&set, &amounts);
 
-    let c_spent = spent.iter().cloned().map(From::from).collect::<Vec<_>>();
+    let c_spent = spent
+        .iter()
+        .cloned()
+        .map(|x| ecash::Proof::try_from(x).unwrap())
+        .collect::<Vec<_>>();
     corecl.burn(c_spent).await.expect("burn");
 
     let amounts = vec![cashu::Amount::from(32_u64), cashu::Amount::from(64_u64)];

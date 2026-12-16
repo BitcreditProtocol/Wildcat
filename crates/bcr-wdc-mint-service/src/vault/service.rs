@@ -3,12 +3,14 @@ use std::collections::HashMap;
 // ----- extra library imports
 use bcr_common::{
     cashu::{self, ProofsMethods},
+    client::core::BRError,
     core::{signature::unblind_ecash_signature, NodeId},
+    ecash,
 };
 use bcr_wdc_utils::keys as keys_utils;
 // ----- local imports
 use crate::{
-    error::Result,
+    error::{Error, Result},
     vault::{Repository, WildcatClient},
     TStamp,
 };
@@ -137,7 +139,11 @@ impl Service {
         if !other_ys.is_empty() {
             proofs.extend(self.repo.load_proofs(other_ys).await?);
         }
-        let proofs: bcr_common::ecash::Proofs = proofs.into_iter().map(Into::into).collect();
+        let proofs: bcr_common::ecash::Proofs = proofs
+            .into_iter()
+            .map(TryFrom::try_from)
+            .collect::<std::result::Result<_, ecash::Error>>()
+            .map_err(|e| Error::InvalidInput(BRError::Generic(e.to_string())))?;
         let memo = format!("Treasury token generated at {now}");
         let token =
             bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), wdc_cl.unit(), proofs)

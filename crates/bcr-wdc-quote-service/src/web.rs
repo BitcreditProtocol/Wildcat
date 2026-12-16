@@ -5,7 +5,7 @@ use axum::extract::{Json, Path, State};
 use bcr_common::{
     cashu,
     core::signature::{deserialize_borsh_msg, schnorr_verify_b64},
-    wire::{self, quotes as wire_quotes},
+    wire::quotes as wire_quotes,
 };
 // ----- local imports
 use crate::{error::Result, quotes, service::Service};

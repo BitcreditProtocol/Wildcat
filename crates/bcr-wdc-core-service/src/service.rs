@@ -673,11 +673,15 @@ mod tests {
             .times(1)
             .returning(|_| Ok(()));
         let service = service(repository.clone(), clowder, treasury);
-        let proofs = c_proofs.iter().cloned().map(From::from).collect::<Vec<_>>();
+        let proofs = c_proofs
+            .iter()
+            .cloned()
+            .map(|x| ecash::Proof::try_from(x).unwrap())
+            .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(From::from)
+            .map(|x| ecash::BlindedMessage::try_from(x).unwrap())
             .collect::<Vec<_>>();
         let signatures = service
             .swap(proofs, outputs, commitment, now)
@@ -713,11 +717,15 @@ mod tests {
         let mut treasury = MockTreasuryService::new();
         treasury.expect_store_proofs().times(0);
         let service = service(repository.clone(), clowder, treasury);
-        let proofs = c_proofs.iter().cloned().map(From::from).collect::<Vec<_>>();
+        let proofs = c_proofs
+            .iter()
+            .cloned()
+            .map(|x| ecash::Proof::try_from(x).unwrap())
+            .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(From::from)
+            .map(|x| ecash::BlindedMessage::try_from(x).unwrap())
             .collect::<Vec<_>>();
         let result = service.swap(proofs, outputs, commitment, now).await;
         assert!(matches!(result, Err(Error::Conflict(_))));
@@ -747,12 +755,12 @@ mod tests {
         let proofs = c_proofs
             .iter()
             .cloned()
-            .map(ecash::Proof::from)
+            .map(|p| ecash::Proof::try_from(p).unwrap())
             .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(ecash::BlindedMessage::from)
+            .map(|b| ecash::BlindedMessage::try_from(b).unwrap())
             .collect::<Vec<_>>();
         let signatures = service
             .swap(proofs.clone(), outputs.clone(), commitment, now)
@@ -786,12 +794,12 @@ mod tests {
         let proofs = c_proofs
             .iter()
             .cloned()
-            .map(ecash::Proof::from)
+            .map(|p| ecash::Proof::try_from(p).unwrap())
             .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(ecash::BlindedMessage::from)
+            .map(|b| ecash::BlindedMessage::try_from(b).unwrap())
             .collect::<Vec<_>>();
         service
             .swap(proofs.clone(), outputs, commitment, now)

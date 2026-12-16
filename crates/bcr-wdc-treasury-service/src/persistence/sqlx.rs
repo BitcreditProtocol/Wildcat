@@ -243,7 +243,8 @@ impl foreign::OnlineRepository for DBForeignOnline {
         let mint_id = mint_id.to_string();
         let mut blobs = Vec::with_capacity(proofs.len());
         for proof in proofs {
-            let blob = ForeignProofBlob::V1(proof.into());
+            let proof = ecash::Proof::try_from(proof).map_err(|e| Error::DB(anyhow!(e)))?;
+            let blob = ForeignProofBlob::V1(proof);
             let jason = serde_json::to_string(&blob).map_err(|e| Error::DB(anyhow!(e)))?;
             blobs.push(jason);
         }
@@ -320,7 +321,8 @@ impl foreign::OnlineRepository for DBForeignOnline {
         for p in proofs {
             let y = p.y().map_err(|e| Error::DB(anyhow!(e)))?;
             ys.push(y.to_string());
-            let blob = ForeignHtlcProofBlob::V1(p.into());
+            let p = ecash::Proof::try_from(p).map_err(|e| Error::DB(anyhow!(e)))?;
+            let blob = ForeignHtlcProofBlob::V1(p);
             let jason = serde_json::to_value(&blob).map_err(|e| Error::DB(anyhow!(e)))?;
             blobs.push(jason);
         }
@@ -401,7 +403,8 @@ impl foreign::OnlineRepository for DBForeignOnline {
         for p in proofs {
             let y = p.y().map_err(|e| Error::DB(anyhow!(e)))?;
             ys.push(y.to_string());
-            let blob = ForeignHtlcProofBlob::V1(p.into());
+            let p = ecash::Proof::try_from(p).map_err(|e| Error::DB(anyhow!(e)))?;
+            let blob = ForeignHtlcProofBlob::V1(p);
             let jason = serde_json::to_value(&blob).map_err(|e| Error::DB(anyhow!(e)))?;
             blobs.push(jason);
         }
@@ -614,8 +617,9 @@ async fn insert_offline_exchange(
             .proofs
             .iter()
             .cloned()
-            .map(ecash::Proof::from)
-            .collect(),
+            .map(ecash::Proof::try_from)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::DB(anyhow!(e)))?,
     });
     let blob = serde_json::to_value(&blob).map_err(|e| Error::DB(anyhow!(e)))?;
     let result = sqlx::query!(
@@ -776,7 +780,8 @@ impl foreign::OfflineRepository for DBForeignOffline {
         for p in proofs {
             let y = p.y().map_err(|e| Error::DB(anyhow!(e)))?;
             ys.push(y.to_string());
-            let blob = ForeignOfflineProofBlob::V1(p.into());
+            let p = ecash::Proof::try_from(p).map_err(|e| Error::DB(anyhow!(e)))?;
+            let blob = ForeignOfflineProofBlob::V1(p);
             blobs.push(serde_json::to_value(&blob).map_err(|e| Error::DB(anyhow!(e)))?);
         }
         let mint_ids = vec![mint_id.to_string(); ys.len()];
@@ -942,7 +947,8 @@ impl vault::Repository for DBVault {
         let mut blob_values = Vec::with_capacity(proofs.len());
         for proof in proofs {
             let y = proof.y().map_err(|e| Error::DB(anyhow!(e)))?;
-            let blob = VaultProofBlob::V1(proof.into());
+            let proof = ecash::Proof::try_from(proof).map_err(|e| Error::DB(anyhow!(e)))?;
+            let blob = VaultProofBlob::V1(proof);
             let blob_value = serde_json::to_value(&blob).map_err(|e| Error::DB(anyhow!(e)))?;
             y_strs.push(y.to_string());
             blob_values.push(blob_value);
@@ -1052,7 +1058,12 @@ fn onchain_mintop_to_row(
     let status = op.status.discriminant();
     match op.status {
         onchain::MintStatus::Pending { blinds } => {
-            blob_v1.blinds = Some(blinds.into_iter().map(Into::into).collect());
+            let blinds = blinds
+                .into_iter()
+                .map(ecash::BlindedMessage::try_from)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::DB(anyhow!(e)))?;
+            blob_v1.blinds = Some(blinds);
         }
         onchain::MintStatus::Paid { signatures } => {
             blob_v1.signatures = Some(signatures.into_iter().map(Into::into).collect());
@@ -1662,17 +1673,21 @@ mod tests {
         let proof = random_proof();
         let cashu_json = serde_json::to_value(&proof).unwrap();
 
-        let stored = serde_json::to_value(ForeignProofBlob::V1(proof.clone().into())).unwrap();
+        let stored =
+            serde_json::to_value(ForeignProofBlob::V1(proof.clone().try_into().unwrap())).unwrap();
         assert_eq!(stored["data"], cashu_json);
         let ForeignProofBlob::V1(back) = serde_json::from_value(stored).unwrap();
         assert_eq!(cashu::Proof::from(back), proof);
 
-        let stored = serde_json::to_value(ForeignHtlcProofBlob::V1(proof.clone().into())).unwrap();
+        let stored =
+            serde_json::to_value(ForeignHtlcProofBlob::V1(proof.clone().try_into().unwrap()))
+                .unwrap();
         assert_eq!(stored["data"], cashu_json);
         let ForeignHtlcProofBlob::V1(back) = serde_json::from_value(stored).unwrap();
         assert_eq!(cashu::Proof::from(back), proof);
 
-        let stored = serde_json::to_value(VaultProofBlob::V1(proof.clone().into())).unwrap();
+        let stored =
+            serde_json::to_value(VaultProofBlob::V1(proof.clone().try_into().unwrap())).unwrap();
         assert_eq!(stored["data"], cashu_json);
         let VaultProofBlob::V1(back) = serde_json::from_value(stored).unwrap();
         assert_eq!(cashu::Proof::from(back), proof);

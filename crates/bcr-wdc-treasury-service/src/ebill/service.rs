@@ -168,8 +168,13 @@ impl Service {
         vault: &dyn VaultService,
     ) -> Result<wire_mint::EbillMintResponse> {
         // basic checks
-        let blinds: Vec<ecash::BlindedMessage> =
-            request.outputs.iter().cloned().map(From::from).collect();
+        let blinds: Vec<_> = request
+            .outputs
+            .iter()
+            .cloned()
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
         bcr_wdc_utils::signatures::basic_blinds_checks(&blinds)
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
         let output_amount = request

@@ -146,11 +146,14 @@ impl Service {
         let _locked = self.mergelock.lock().await;
         let (unspent_ys, other_ys) = self.clean_local().await?;
         // core refuses to swap proofs that are not unspent, so only those are merged
-        let mut proofs = self.merge(unspent_ys, now).await?;
+        let mut c_proofs = self.merge(unspent_ys, now).await?;
         if !other_ys.is_empty() {
-            proofs.extend(self.repo.load_proofs(other_ys).await?);
+            c_proofs.extend(self.repo.load_proofs(other_ys).await?);
         }
-        let proofs: bcr_common::ecash::Proofs = proofs.into_iter().map(Into::into).collect();
+        let proofs: Vec<_> = c_proofs
+            .into_iter()
+            .map(bcr_common::ecash::Proof::try_from)
+            .collect::<std::result::Result<_, _>>()?;
         let memo = format!("Treasury token generated at {now}");
         let token =
             bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), self.wdc_cl.unit(), proofs)

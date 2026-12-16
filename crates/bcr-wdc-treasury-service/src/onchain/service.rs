@@ -68,12 +68,13 @@ impl Service {
         request: wire_mint::OnchainMintQuoteRequest,
         now: TStamp,
     ) -> Result<wire_mint::OnchainMintQuoteResponse> {
-        let blinds: Vec<ecash::BlindedMessage> = request
+        let blinds: Vec<_> = request
             .blinded_messages
             .iter()
             .cloned()
-            .map(From::from)
-            .collect();
+            .map(ecash::BlindedMessage::try_from)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
         bcr_wdc_utils::signatures::basic_blinds_checks(&blinds)
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
         let qid = Uuid::new_v4();
@@ -780,7 +781,11 @@ mod tests {
         let mut vault = MockVaultService::new();
         let (kinfo, keyset) = core_tests::generate_random_ecash_keyset();
         let c_proofs = core_tests::generate_random_ecash_proofs(&keyset, &[Amount::from(8_u64)]);
-        let proofs: Vec<_> = c_proofs.iter().cloned().map(ecash::Proof::from).collect();
+        let proofs: Vec<_> = c_proofs
+            .iter()
+            .cloned()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect();
         let input_ys = proofs.ys().unwrap();
         let qid = Uuid::new_v4();
         let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap();
@@ -871,7 +876,11 @@ mod tests {
         let vault = MockVaultService::new();
         let (_, keyset) = core_tests::generate_random_ecash_keyset();
         let c_proofs = core_tests::generate_random_ecash_proofs(&keyset, &[Amount::from(8_u64)]);
-        let proofs: Vec<_> = c_proofs.iter().cloned().map(ecash::Proof::from).collect();
+        let proofs: Vec<_> = c_proofs
+            .iter()
+            .cloned()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect();
         let input_ys = proofs.ys().unwrap();
         let qid = Uuid::new_v4();
         let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap();
@@ -1033,7 +1042,11 @@ mod tests {
         let mut vault = MockVaultService::new();
         let (kinfo, keyset) = core_tests::generate_random_ecash_keyset();
         let c_proofs = core_tests::generate_random_ecash_proofs(&keyset, &[Amount::from(8_u64)]);
-        let proofs: Vec<_> = c_proofs.iter().cloned().map(ecash::Proof::from).collect();
+        let proofs: Vec<_> = c_proofs
+            .iter()
+            .cloned()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect();
         let input_ys = proofs.ys().unwrap();
         let qid = Uuid::new_v4();
         let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap();
@@ -1424,7 +1437,11 @@ mod tests {
     ) -> (Uuid, Vec<ecash::Proof>, onchain::MeltOperation) {
         let (_, keyset) = core_tests::generate_random_ecash_keyset();
         let c_proofs = core_tests::generate_random_ecash_proofs(&keyset, &[Amount::from(8_u64)]);
-        let proofs: Vec<_> = c_proofs.iter().cloned().map(ecash::Proof::from).collect();
+        let proofs: Vec<_> = c_proofs
+            .iter()
+            .cloned()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect();
         let qid = Uuid::new_v4();
         let op = onchain::MeltOperation {
             qid,

@@ -683,11 +683,15 @@ mod tests {
             .times(1)
             .returning(|_| Ok(()));
         let service = service(repository.clone(), clowder);
-        let proofs = c_proofs.iter().cloned().map(From::from).collect::<Vec<_>>();
+        let proofs = c_proofs
+            .iter()
+            .cloned()
+            .map(|x| ecash::Proof::try_from(x).unwrap())
+            .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(From::from)
+            .map(|x| ecash::BlindedMessage::try_from(x).unwrap())
             .collect::<Vec<_>>();
         let signatures = service
             .swap(&treasury, proofs, outputs, commitment, now)
@@ -723,11 +727,15 @@ mod tests {
         let mut treasury = MockTreasuryService::new();
         treasury.expect_store_proofs().times(0);
         let service = service(repository.clone(), clowder);
-        let proofs = c_proofs.iter().cloned().map(From::from).collect::<Vec<_>>();
+        let proofs = c_proofs
+            .iter()
+            .cloned()
+            .map(|x| ecash::Proof::try_from(x).unwrap())
+            .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(From::from)
+            .map(|x| ecash::BlindedMessage::try_from(x).unwrap())
             .collect::<Vec<_>>();
         let result = service
             .swap(&treasury, proofs, outputs, commitment, now)
@@ -759,12 +767,12 @@ mod tests {
         let proofs = c_proofs
             .iter()
             .cloned()
-            .map(ecash::Proof::from)
+            .map(|p| ecash::Proof::try_from(p).unwrap())
             .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(ecash::BlindedMessage::from)
+            .map(|b| ecash::BlindedMessage::try_from(b).unwrap())
             .collect::<Vec<_>>();
         let signatures = service
             .swap(&treasury, proofs.clone(), outputs.clone(), commitment, now)
@@ -798,12 +806,12 @@ mod tests {
         let proofs = c_proofs
             .iter()
             .cloned()
-            .map(ecash::Proof::from)
+            .map(|p| ecash::Proof::try_from(p).unwrap())
             .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(ecash::BlindedMessage::from)
+            .map(|b| ecash::BlindedMessage::try_from(b).unwrap())
             .collect::<Vec<_>>();
         service
             .swap(&treasury, proofs.clone(), outputs, commitment, now)
