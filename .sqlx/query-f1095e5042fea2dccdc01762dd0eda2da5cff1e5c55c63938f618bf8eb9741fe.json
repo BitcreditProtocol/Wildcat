@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT qid, status, submitted, maturity_date, bill_id, bill_sum,\n                   bill_drawee_id, bill_drawer_id, bill_payer_id, bill_holder_id, blob as \"blob: Json<QuoteBlob>\"\n            FROM quote_quotes\n            WHERE bill_id = $1 AND bill_holder_id = $2\n            ORDER BY submitted DESC\n            ",
+  "query": "\n            SELECT qid, status, submitted, maturity_date, bill_id, bill_sum, bill_unit,\n                   bill_drawee_id, bill_drawer_id, bill_payer_id, bill_holder_id, blob as \"blob: Json<QuoteBlob>\"\n            FROM quote_quotes\n            WHERE bill_id = $1 AND bill_holder_id = $2\n            ORDER BY submitted DESC\n            ",
   "describe": {
     "columns": [
       {
@@ -35,26 +35,31 @@
       },
       {
         "ordinal": 6,
+        "name": "bill_unit",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 7,
         "name": "bill_drawee_id",
         "type_info": "Text"
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "bill_drawer_id",
         "type_info": "Text"
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "bill_payer_id",
         "type_info": "Text"
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "bill_holder_id",
         "type_info": "Text"
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "blob: Json<QuoteBlob>",
         "type_info": "Jsonb"
       }
@@ -76,8 +81,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "c5451b8fbb2b2d2029f1b073d1fcbec07a530edce555dc577fb0c86c71349e39"
+  "hash": "f1095e5042fea2dccdc01762dd0eda2da5cff1e5c55c63938f618bf8eb9741fe"
 }

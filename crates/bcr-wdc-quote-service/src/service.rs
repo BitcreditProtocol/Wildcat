@@ -3,10 +3,10 @@
 use async_trait::async_trait;
 use bcr_common::{
     cashu,
-    core::{maturity, BillId, NodeId},
+    core::{amount, maturity, BillId, NodeId},
+    ecash,
     wire::{bill as wire_bill, quotes as wire_quotes},
 };
-use bitcoin as btc;
 use uuid::Uuid;
 // ----- local imports
 use crate::{
@@ -50,8 +50,10 @@ pub enum MintingStatus {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait WdcClient: Send + Sync {
+    /// the keyset is denominated in `unit`, the currency of the bill being minted
     async fn get_keyset_with_expiration_date(
         &self,
+        unit: ecash::CurrencyUnit,
         expiration_date: time::Date,
     ) -> Result<cashu::Id>;
     /// amount is the bill sum, the mint fee (amount - discounted) is minted by the treasury
@@ -83,7 +85,7 @@ pub trait WdcClient: Send + Sync {
     async fn notify_new_ebill_quote(
         &self,
         qid: Uuid,
-        sum: u64,
+        sum: amount::Amount,
         drawee: String,
         maturity_date: time::Date,
     ) -> Result<()>;
@@ -331,7 +333,7 @@ impl Service {
         let expiration_date = calculate_expiration_from_maturity(quote.bill.maturity_date)?;
         let kid = self
             .wdc_client
-            .get_keyset_with_expiration_date(expiration_date)
+            .get_keyset_with_expiration_date(quote.bill.sum.unit, expiration_date)
             .await?;
         let expiration = ttl
             .unwrap_or(calculate_default_expiration_date_for_quote(submitted))
@@ -381,13 +383,13 @@ impl Service {
                 StatusDiscriminants::from(quote.status.clone()),
             ));
         };
-        let fees_amount = mint_fee(quote.bill.sum, discounted)?;
+        let fees_amount = mint_fee(&quote.bill.sum, discounted)?;
         quote.override_failed_ebill_validation(fees_amount)?;
         self.trigger_enable_minting_operations(
             qid,
             keyset_id,
             wallet_pubkey,
-            quote.bill.sum,
+            quote.bill.sum.amount,
             discounted,
             quote.bill.id.clone(),
         )
@@ -416,13 +418,13 @@ impl Service {
                 StatusDiscriminants::from(quote.status.clone()),
             ));
         };
-        let fees_amount = mint_fee(quote.bill.sum, discounted)?;
+        let fees_amount = mint_fee(&quote.bill.sum, discounted)?;
         quote.start_minting(fees_amount)?;
         self.trigger_enable_minting_operations(
             qid,
             keyset_id,
             wallet_pubkey,
-            quote.bill.sum,
+            quote.bill.sum.amount,
             discounted,
             quote.bill.id.clone(),
         )
@@ -480,9 +482,13 @@ impl Service {
 const MATURITY_OUT_OF_RANGE: &str = "maturity date out of range";
 
 /// the mint fee is what the bill is worth beyond what the wallet is allowed to mint
-fn mint_fee(sum: u64, discounted: u64) -> Result<u64> {
-    sum.checked_sub(discounted).ok_or_else(|| {
-        Error::InvalidInput(format!("discounted {discounted} exceeds bill amount {sum}"))
+/// `discounted` is implicitly denominated in the bill's currency
+fn mint_fee(sum: &amount::Amount, discounted: u64) -> Result<u64> {
+    sum.amount.checked_sub(discounted).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "discounted {discounted} exceeds bill amount {} {}",
+            sum.amount, sum.unit
+        ))
     })
 }
 
@@ -508,11 +514,10 @@ fn validate_basic_ebill_rules(bill: &BillInfo, now: TStamp) -> Result<()> {
     if credit_ends_at(bill.maturity_date)? <= now {
         return Err(Error::InvalidInput(String::from("bill matured")));
     }
-    // BillInfo.sum is still denominated in sats (see bcr_common::wire::quotes::BillInfo)
-    let min = btc::Amount::ONE_SAT.to_sat();
-    let max = btc::Amount::MAX_MONEY.to_sat();
-    if bill.sum <= min || bill.sum > max {
-        return Err(Error::InvalidInput(format!("{min} < bill_amount < {max}")));
+    let max = bcr_wdc_utils::limits::max_bill_sum(bill.sum.unit)
+        .ok_or(Error::UnsupportedUnit(bill.sum.unit))?;
+    if bill.sum.amount == 0 || bill.sum.amount >= max {
+        return Err(Error::InvalidInput(format!("0 < bill_amount < {max}",)));
     }
     Ok(())
 }
@@ -540,7 +545,10 @@ mod tests {
             payee: wire_bill::BillParticipant::Ident(holder.clone()),
             current_holder: wire_bill::BillParticipant::Ident(holder),
             endorsees: Default::default(),
-            sum: rng.gen_range(1000..100000),
+            sum: amount::Amount {
+                amount: rng.gen_range(1000..100000),
+                unit: ecash::DEFAULT_CURRENCY_UNIT,
+            },
             maturity_date: (time::OffsetDateTime::now_utc()
                 + time::Duration::days(rng.gen_range(10..30)))
             .date(),
@@ -564,6 +572,117 @@ mod tests {
 
         bill.maturity_date = time::Date::MAX;
         assert!(validate_basic_ebill_rules(&bill, last_second).is_err());
+    }
+
+    #[test]
+    fn test_validate_basic_ebill_rules_amount_bounds_per_unit() {
+        let now = time::OffsetDateTime::now_utc();
+        let mut bill = generate_random_bill();
+        let usd = ecash::CurrencyUnit::new("usd").unwrap();
+        let cap = bcr_wdc_utils::limits::max_bill_sum(usd).unwrap();
+
+        bill.sum = amount::Amount {
+            amount: 1,
+            unit: usd,
+        };
+        assert!(validate_basic_ebill_rules(&bill, now).is_ok());
+        bill.sum.amount = cap - 1;
+        assert!(validate_basic_ebill_rules(&bill, now).is_ok());
+        bill.sum.amount = cap;
+        assert!(matches!(
+            validate_basic_ebill_rules(&bill, now),
+            Err(Error::InvalidInput(_))
+        ));
+        bill.sum.amount = 0;
+        assert!(matches!(
+            validate_basic_ebill_rules(&bill, now),
+            Err(Error::InvalidInput(_))
+        ));
+
+        // a currency without a cap is refused
+        bill.sum = amount::Amount {
+            amount: 1000,
+            unit: ecash::CurrencyUnit::new("gbp").unwrap(),
+        };
+        assert!(matches!(
+            validate_basic_ebill_rules(&bill, now),
+            Err(Error::UnsupportedUnit(_))
+        ));
+    }
+
+    fn pending_quote_for(unit: ecash::CurrencyUnit, submitted: TStamp) -> Quote {
+        let mut bill = generate_random_bill();
+        bill.sum.unit = unit;
+        bill.maturity_date = (submitted + time::Duration::days(20)).date();
+        Quote::new(
+            bill,
+            bcr_common::core::generate_random_keypair()
+                .public_key()
+                .into(),
+            submitted,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_offer_requests_keyset_in_bill_unit() {
+        let submitted = time::macros::datetime!(2026-01-01 12:00 UTC);
+        let eur = ecash::CurrencyUnit::new("eur").unwrap();
+        let quote = pending_quote_for(eur, submitted);
+        let qid = quote.id;
+        let expiration_date = calculate_expiration_from_maturity(quote.bill.maturity_date).unwrap();
+
+        let mut repo = MockRepository::new();
+        repo.expect_load()
+            .times(1)
+            .with(eq(qid))
+            .returning(move |_| Ok(Some(quote.clone())));
+        repo.expect_update_status_if_pending()
+            .times(1)
+            .returning(|_, _| Ok(()));
+        let mut wdc_client = MockWdcClient::new();
+        let kid = core_tests::generate_random_ecash_keyset().0.id;
+        wdc_client
+            .expect_get_keyset_with_expiration_date()
+            .times(1)
+            .with(eq(eur), eq(expiration_date))
+            .returning(move |_, _| Ok(kid.into()));
+
+        let service = Service {
+            quotes: Box::new(repo),
+            wdc_client: Box::new(wdc_client),
+            mint_url: cashu::MintUrl::from_str(TEST_URL).unwrap(),
+            user_decision_retention: time::Duration::days(1),
+        };
+        service.offer(qid, 900, submitted, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_offer_without_keyset_in_bill_unit_keeps_quote_pending() {
+        let submitted = time::macros::datetime!(2026-01-01 12:00 UTC);
+        let eur = ecash::CurrencyUnit::new("eur").unwrap();
+        let quote = pending_quote_for(eur, submitted);
+        let qid = quote.id;
+
+        let mut repo = MockRepository::new();
+        repo.expect_load()
+            .times(1)
+            .with(eq(qid))
+            .returning(move |_| Ok(Some(quote.clone())));
+        repo.expect_update_status_if_pending().times(0);
+        let mut wdc_client = MockWdcClient::new();
+        wdc_client
+            .expect_get_keyset_with_expiration_date()
+            .times(1)
+            .returning(|unit, _| Err(Error::UnsupportedUnit(unit)));
+
+        let service = Service {
+            quotes: Box::new(repo),
+            wdc_client: Box::new(wdc_client),
+            mint_url: cashu::MintUrl::from_str(TEST_URL).unwrap(),
+            user_decision_retention: time::Duration::days(1),
+        };
+        let res = service.offer(qid, 900, submitted, None).await;
+        assert!(matches!(res, Err(Error::UnsupportedUnit(u)) if u == eur));
     }
 
     #[tokio::test]
@@ -595,8 +714,8 @@ mod tests {
         wdc_client
             .expect_get_keyset_with_expiration_date()
             .times(1)
-            .with(eq(expiration_date))
-            .returning(move |_| Ok(kid.into()));
+            .with(eq(ecash::DEFAULT_CURRENCY_UNIT), eq(expiration_date))
+            .returning(move |_, _| Ok(kid.into()));
 
         let service = Service {
             quotes: Box::new(repo),
@@ -784,7 +903,7 @@ mod tests {
                     status: Status::Offered {
                         keyset_id: keyset_id.into(),
                         ttl: now + time::Duration::days(1),
-                        discounted: rnd_bill.sum,
+                        discounted: rnd_bill.sum.amount,
                         wallet_pubkey,
                     },
                     id,
@@ -826,7 +945,7 @@ mod tests {
                     status: Status::Offered {
                         keyset_id: keyset_id.into(),
                         ttl: now,
-                        discounted: rnd_bill.sum,
+                        discounted: rnd_bill.sum.amount,
                         wallet_pubkey,
                     },
                     id,
@@ -872,7 +991,7 @@ mod tests {
                     status: Status::Offered {
                         keyset_id: keyset_id.into(),
                         ttl: now,
-                        discounted: rnd_bill.sum,
+                        discounted: rnd_bill.sum.amount,
                         wallet_pubkey,
                     },
                     id,
@@ -980,9 +1099,9 @@ mod tests {
             bcr_common::core::generate_random_keypair().public_key(),
         );
         let fee = 10;
-        let discounted = quote.bill.sum - 10;
+        let discounted = quote.bill.sum.amount - 10;
         let bill_id = quote.bill.id.clone();
-        let bill_sum = quote.bill.sum;
+        let bill_sum = quote.bill.sum.amount;
         quote.status = Status::FailedEbillValidation {
             keyset_id: keyset_id.into(),
             discounted,

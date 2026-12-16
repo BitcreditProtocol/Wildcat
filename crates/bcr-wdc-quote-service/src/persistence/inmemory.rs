@@ -182,16 +182,47 @@ impl Repository for QuotesIDMap {
             .map(|(_, quote)| quote.clone())
             .collect();
         if let Some(sort) = sort {
-            a.sort_by(|q1, q2| match sort {
-                SortOrder::BillMaturityDateAsc => q1.bill.maturity_date.cmp(&q2.bill.maturity_date),
-                SortOrder::BillMaturityDateDesc => {
+            let comparator = match sort {
+                SortOrder::BillMaturityDateAsc => |q1: &quotes::Quote, q2: &quotes::Quote| {
+                    q1.bill.maturity_date.cmp(&q2.bill.maturity_date)
+                },
+                SortOrder::BillMaturityDateDesc => |q1: &quotes::Quote, q2: &quotes::Quote| {
                     q2.bill.maturity_date.cmp(&q1.bill.maturity_date)
+                },
+                SortOrder::SubmittedAsc => {
+                    |q1: &quotes::Quote, q2: &quotes::Quote| q1.submitted.cmp(&q2.submitted)
                 }
-                SortOrder::SubmittedAsc => q1.submitted.cmp(&q2.submitted),
-                SortOrder::SubmittedDesc => q2.submitted.cmp(&q1.submitted),
-                SortOrder::AmountAsc => q1.bill.sum.cmp(&q2.bill.sum),
-                SortOrder::AmountDesc => q2.bill.sum.cmp(&q1.bill.sum),
-            });
+                SortOrder::SubmittedDesc => {
+                    |q1: &quotes::Quote, q2: &quotes::Quote| q2.submitted.cmp(&q1.submitted)
+                }
+                SortOrder::AmountAsc => |q1: &quotes::Quote, q2: &quotes::Quote| {
+                    q1.bill
+                        .sum
+                        .amount
+                        .partial_cmp(&q2.bill.sum.amount)
+                        .unwrap_or_else(|| {
+                            q1.bill
+                                .sum
+                                .unit
+                                .to_string()
+                                .cmp(&q2.bill.sum.unit.to_string())
+                        })
+                },
+                SortOrder::AmountDesc => |q1: &quotes::Quote, q2: &quotes::Quote| {
+                    q2.bill
+                        .sum
+                        .amount
+                        .partial_cmp(&q1.bill.sum.amount)
+                        .unwrap_or_else(|| {
+                            q2.bill
+                                .sum
+                                .unit
+                                .to_string()
+                                .cmp(&q1.bill.sum.unit.to_string())
+                        })
+                },
+            };
+            a.sort_by(comparator);
         }
         let b = a
             .into_iter()

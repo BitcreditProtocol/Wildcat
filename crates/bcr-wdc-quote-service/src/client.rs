@@ -10,7 +10,8 @@ use bcr_common::{
         ebill::Client as EBillClient,
         treasury::{Client as TreasuryClient, Error as TreasuryError},
     },
-    core::BillId,
+    core::{amount, BillId},
+    ecash,
     wire::{bill as wire_bill, notification as wire_notification, quotes as wire_quotes},
 };
 use uuid::Uuid;
@@ -35,8 +36,14 @@ pub struct WildcatCl {
 impl WdcClient for WildcatCl {
     async fn get_keyset_with_expiration_date(
         &self,
+        unit: ecash::CurrencyUnit,
         redemption_date: time::Date,
     ) -> Result<cashu::Id> {
+        if unit != ecash::DEFAULT_CURRENCY_UNIT {
+            return Err(Error::InvalidInput(String::from(
+                "currency unit not supported yet",
+            )));
+        }
         let kinfo = self
             .core
             .get_or_create_keyset_with_expiration(redemption_date)
@@ -110,13 +117,14 @@ impl WdcClient for WildcatCl {
     async fn notify_new_ebill_quote(
         &self,
         qid: Uuid,
-        sum: u64,
+        sum: amount::Amount,
         drawee: String,
         maturity_date: time::Date,
     ) -> Result<()> {
         let fields = HashMap::from([
             (String::from("quote_id"), qid.to_string()),
-            (String::from("amount"), sum.to_string()),
+            (String::from("amount"), sum.amount.to_string()),
+            (String::from("currency"), sum.unit.to_string()),
             (String::from("drawee"), drawee),
             (String::from("maturity_date"), maturity_date.to_string()),
         ]);

@@ -5,8 +5,7 @@ use axum::extract::{Json, Path, State};
 use bcr_common::{
     cashu,
     core::signature::{deserialize_borsh_msg, schnorr_verify_b64},
-    ecash,
-    wire::quotes as wire_quotes,
+    wire::{self, quotes as wire_quotes},
 };
 // ----- local imports
 use crate::{error::Result, quotes, service::Service};
@@ -14,6 +13,34 @@ use crate::{error::Result, quotes, service::Service};
 // ----- end imports
 
 ///--------------------------- Enquire mint quote
+pub async fn enquire_quote_v1(
+    State(ctrl): State<Arc<Service>>,
+    Json(signed_request): Json<wire_quotes::SignedEnquireRequest>,
+) -> Result<Json<wire_quotes::EnquireReply>> {
+    tracing::debug!("Received mint quote request for bill",);
+
+    let payload_v1: wire_quotes::EnquireRequestV1 = deserialize_borsh_msg(&signed_request.content)?;
+    let content = payload_v1.content.into();
+    let bill_info = ctrl.validate_and_decrypt_shared_bill(&content).await?;
+    let minting_pk = *payload_v1.minting_pubkey;
+    // after validating bill, validate req using the calculated holder
+    let holder = bill_info.endorsees.last().unwrap_or(&bill_info.payee);
+    schnorr_verify_b64(
+        &signed_request.content,
+        &signed_request.signature,
+        &holder.node_id().pub_key().x_only_public_key().0,
+    )?;
+    let bill = quotes::convert_to_billinfo(bill_info, content)?;
+    let id = ctrl
+        .enquire(
+            bill,
+            cashu::PublicKey::from(minting_pk),
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+    Ok(Json(wire_quotes::EnquireReply { id }))
+}
+
 pub async fn enquire_quote(
     State(ctrl): State<Arc<Service>>,
     Json(signed_request): Json<wire_quotes::SignedEnquireRequest>,
@@ -60,17 +87,11 @@ fn convert_to_enquire_reply(quote: quotes::Quote) -> wire_quotes::StatusReply {
             wallet_pubkey: *wallet_pubkey,
         },
         quotes::Status::OfferExpired { tstamp, discounted } => {
-            wire_quotes::StatusReply::OfferExpired {
-                tstamp,
-                discounted,
-                unit: ecash::DEFAULT_CURRENCY_UNIT,
-            }
+            wire_quotes::StatusReply::OfferExpired { tstamp, discounted }
         }
-        quotes::Status::Rejected { tstamp, discounted } => wire_quotes::StatusReply::Rejected {
-            tstamp,
-            discounted,
-            unit: ecash::DEFAULT_CURRENCY_UNIT,
-        },
+        quotes::Status::Rejected { tstamp, discounted } => {
+            wire_quotes::StatusReply::Rejected { tstamp, discounted }
+        }
         quotes::Status::Accepted {
             keyset_id,
             discounted,

@@ -4,7 +4,7 @@
 use arbitrary::Arbitrary;
 use bcr_common::{
     cashu,
-    core::BillId,
+    core::{amount, BillId},
     wire::{bill as wire_bill, quotes as wire_quotes},
 };
 #[cfg(test)]
@@ -22,7 +22,7 @@ pub struct BillInfo {
     pub payee: wire_bill::BillParticipant,
     pub endorsees: Vec<wire_bill::BillParticipant>,
     pub current_holder: wire_bill::BillParticipant,
-    pub sum: u64,
+    pub sum: amount::Amount,
     #[serde(with = "bcr_common::wire::bill_date")]
     pub maturity_date: time::Date,
     pub file_urls: Vec<url::Url>,
@@ -65,8 +65,13 @@ impl From<BillInfo> for wire_quotes::BillInfo {
 #[cfg(test)]
 impl BillInfo {
     pub fn random() -> Self {
+        use bcr_common::ecash;
         let seed: [u8; 4] = rand::random();
         let mut seed = arbitrary::Unstructured::new(&seed);
+        let sum = amount::Amount {
+            amount: u64::arbitrary(&mut seed).unwrap(),
+            unit: ecash::DEFAULT_CURRENCY_UNIT,
+        };
         Self {
             id: random_bill_id(),
             drawee: random_identity_public_data().1,
@@ -74,7 +79,7 @@ impl BillInfo {
             payee: wire_bill::BillParticipant::Ident(random_identity_public_data().1),
             endorsees: Vec::default(),
             current_holder: wire_bill::BillParticipant::Ident(random_identity_public_data().1),
-            sum: u64::arbitrary(&mut seed).unwrap(),
+            sum,
             maturity_date: time::macros::date!(1970 - 01 - 01),
             file_urls: Vec::default(),
             shared_bill_data: String::default(),
@@ -151,7 +156,7 @@ pub struct Quote {
 pub struct LightQuote {
     pub id: Uuid,
     pub status: StatusDiscriminants,
-    pub sum: u64,
+    pub sum: amount::Amount,
     pub maturity_date: time::Date,
 }
 
