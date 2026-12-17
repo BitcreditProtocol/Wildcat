@@ -69,6 +69,9 @@ pub async fn init_app(seed: &[u8], cfg: config::App) -> (AppController, Vec<Rout
         repository.max_connections > 0,
         "Repository must allow at least one connection"
     );
+    // mint-service is the first service to start: it brings the shared
+    // schema up to date for every other service
+    bcr_wdc_utils::db::postgres::run_migration(&repository).await;
     // the single pool shared by every mint repository, so `max_connections`
     // caps the whole service rather than each repository
     let pool = bcr_wdc_utils::db::postgres::connect(&repository)

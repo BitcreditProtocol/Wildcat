@@ -59,6 +59,8 @@ impl AppController {
         let repository: Arc<dyn Repository> = match backend {
             db::DBBackend::Surreal => Arc::new(surreal_db),
             db::DBBackend::Postgres | db::DBBackend::DefaultPostgres => {
+                // schema migrations are applied at every start-up
+                db::postgres::run_migration(&repository_new).await;
                 let pool = db::postgres::connect(&repository_new)
                     .await
                     .expect("Failed to connect to PostgreSQL");
