@@ -64,7 +64,7 @@ impl AppController {
 
         // pre-flight checklist
         let filter = wire_keys::KeysetInfoFilters {
-            unit: Some(CoreClient::currency_unit()),
+            unit: Some(ecash::DEFAULT_CURRENCY_UNIT),
             ..Default::default()
         };
         let kinfos = core_cl
@@ -77,7 +77,11 @@ impl AppController {
                 "pre-flight check warning: core service has no perpetual keysets configured"
             );
             core_cl
-                .new_keyset(None, Self::MINIMUM_KEYSET_FEE_RATE_PPK)
+                .new_keyset(
+                    None,
+                    ecash::DEFAULT_CURRENCY_UNIT,
+                    Self::MINIMUM_KEYSET_FEE_RATE_PPK,
+                )
                 .await
                 .expect("pre-flight check failed: core service is not responding to new_keyset");
         }

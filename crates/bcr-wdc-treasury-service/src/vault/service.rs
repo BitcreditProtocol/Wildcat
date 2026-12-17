@@ -2,8 +2,7 @@
 use std::collections::{HashMap, HashSet};
 // ----- extra library imports
 use bcr_common::{
-    cashu::{self, ProofsMethods},
-    core::{signature::unblind_ecash_signature, swap::wallet as swap_wallet, NodeId},
+    cashu::{self, ProofsMethods}, core::{NodeId, signature::unblind_ecash_signature, swap::wallet as swap_wallet}, ecash,
 };
 use bcr_wdc_utils::keys as keys_utils;
 // ----- local imports
@@ -83,7 +82,6 @@ impl Service {
             swappable.extend(kept);
             return Ok(swappable);
         }
-        // merged proofs come back on the inputs' keysets, so these cover the whole loop
         let kids: HashSet<cashu::Id> = swappable.iter().map(|p| p.keyset_id).collect();
         let mut kinfos = HashMap::with_capacity(kids.len());
         let mut keysets = HashMap::with_capacity(kids.len());
@@ -150,13 +148,22 @@ impl Service {
         if !other_ys.is_empty() {
             c_proofs.extend(self.repo.load_proofs(other_ys).await?);
         }
+        // merged proofs come back on the inputs' keysets, so these cover the whole loop
+        let kids: HashSet<cashu::Id> = c_proofs.iter().map(|p| p.keyset_id).collect();
+        let mut kinfos = HashMap::with_capacity(kids.len());
+        let mut keysets = HashMap::with_capacity(kids.len());
+        for kid in kids {
+            kinfos.insert(kid, self.wdc_cl.keyset_info(kid).await?);
+            keysets.insert(kid, self.wdc_cl.keys(kid).await?);
+
+        }
         let proofs: Vec<_> = c_proofs
             .into_iter()
             .map(bcr_common::ecash::Proof::try_from)
             .collect::<std::result::Result<_, _>>()?;
         let memo = format!("Treasury token generated at {now}");
         let token =
-            bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), self.wdc_cl.unit(), proofs)
+            bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), ecash::DEFAULT_CURRENCY_UNIT.into(), Vec::new())
                 .with_mint_url(self.my_url.to_string())
                 .with_memo(memo);
         Ok(token.into())
@@ -269,9 +276,6 @@ mod tests {
     }
 
     fn vault_service(repo: VaultMap, mut wdc_cl: MockWildcatClient) -> Service {
-        wdc_cl
-            .expect_unit()
-            .returning(|| cashu::CurrencyUnit::Custom(String::from("crsat")));
         Service {
             repo: Box::new(repo),
             wdc_cl: Box::new(wdc_cl),
@@ -547,9 +551,6 @@ mod tests {
             .times(1)
             .returning(move |_| Ok(loaded.clone()));
         let expected_unit = unit.clone();
-        wdc_cl
-            .expect_unit()
-            .returning(move || expected_unit.clone());
         let service = Service {
             repo: Box::new(repo),
             wdc_cl: Box::new(wdc_cl),

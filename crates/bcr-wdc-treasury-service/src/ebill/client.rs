@@ -166,7 +166,7 @@ impl ebill::WildcatClient for WildcatCl {
         let request = wire_bill::RequestToPayBitcreditBillPayload {
             bill_id,
             deadline,
-            currency: CoreClient::currency_unit(),
+            currency: ecash::DEFAULT_CURRENCY_UNIT,
             payment_address: payment_address.into_unchecked(),
         };
         let resp: wire_bill::RequestToPayBitcreditBillResponse =
