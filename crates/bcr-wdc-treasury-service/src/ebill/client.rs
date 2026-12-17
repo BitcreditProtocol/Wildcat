@@ -9,7 +9,7 @@ use bcr_common::{
         core::Client as CoreClient, ebill::Client as EbillClient,
     },
     clowder::taproot,
-    core::{self, BillId},
+    core::{self, amount, BillId},
     ecash,
     wire::{bill as wire_bill, clowder as wire_clowder},
 };
@@ -161,12 +161,13 @@ impl ebill::WildcatClient for WildcatCl {
         &self,
         bill_id: core::BillId,
         deadline: TStamp,
+        exchange_rate: amount::ExchangeRate,
         payment_address: bitcoin::Address,
     ) -> Result<secp256k1::SecretKey> {
         let request = wire_bill::RequestToPayBitcreditBillPayload {
             bill_id,
             deadline,
-            currency: ecash::DEFAULT_CURRENCY_UNIT,
+            exchange_rate,
             payment_address: payment_address.into_unchecked(),
         };
         let resp: wire_bill::RequestToPayBitcreditBillResponse =
@@ -179,9 +180,9 @@ impl ebill::WildcatClient for WildcatCl {
         Ok(status.payment_status.paid)
     }
 
-    async fn get_bill_unit(&self, bill_id: core::BillId) -> Result<ecash::CurrencyUnit> {
+    async fn get_bill_amount(&self, bill_id: core::BillId) -> Result<amount::Amount> {
         let bill = self.ebill.get_bill(&bill_id).await?;
-        Ok(bill.data.sum.unit)
+        Ok(bill.data.amount)
     }
 }
 

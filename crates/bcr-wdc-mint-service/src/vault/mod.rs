@@ -26,6 +26,7 @@ pub trait Repository: Send + Sync {
 #[async_trait]
 pub trait WildcatClient: Send + Sync {
     async fn check_spent(&self, proofs: Vec<cashu::PublicKey>) -> Result<Vec<cashu::ProofState>>;
+    async fn keyset_info(&self, kid: cashu::Id) -> Result<ecash::KeySetInfo>;
     async fn keys(&self, kid: cashu::Id) -> Result<ecash::KeySet>;
     /// canonical committed swap (beta attestation, mint commitment, swap), so clowder is
     /// informed of the movement. Every input must carry its DLEQ proof for the attestation.

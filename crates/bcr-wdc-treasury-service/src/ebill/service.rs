@@ -250,22 +250,25 @@ impl Service {
     pub async fn request_to_pay_ebill(
         &self,
         bid: BillId,
-        rated: amount::RatedAmount,
+        rate: amount::ExchangeRate,
         deadline: TStamp,
     ) -> Result<()> {
-        let bill_unit = self.wildcatcl.get_bill_unit(bid.clone()).await?;
-        if rated.unit() != bill_unit {
-            let msg = format!("bill {bid} {} != amount {}", bill_unit, rated.unit());
-            return Err(Error::InvalidInput(msg));
-        }
-        if rated.other_unit().to_string() != String::from("sat") {
-            let msg = format!("amount must be in sat, got {}", rated.other_unit());
-            return Err(Error::InvalidInput(msg));
-        }
+        let bill_amount = self.wildcatcl.get_bill_amount(bid.clone()).await?;
+        let rated = match bill_amount.to_rate(rate) {
+            Ok(rated) => rated,
+            Err(e) => {
+                let msg = format!("failed to convert bill amount to rate: {e}");
+                return Err(Error::InvalidInput(msg));
+            }
+        };
         let sats = rated
             .convert(bcr_common::rust_decimal::RoundingStrategy::MidpointNearestEven)
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
-        assert_eq!(sats.unit.to_string(), String::from("sat"));
+        // TODO: replace with associated function in bcr-common
+        if sats.unit.to_string().as_str() != "sat" {
+            let msg = format!("unsupported currency unit: {}", sats.unit);
+            return Err(Error::InvalidInput(msg));
+        }
         let amount = bitcoin::Amount::from_sat(sats.amount);
         let (block_id, previous_block_hash) =
             self.wildcatcl.prepare_request_to_pay(bid.clone()).await?;
@@ -275,7 +278,7 @@ impl Service {
             .await?;
         let _bill_private_key = self
             .wildcatcl
-            .request_to_pay(bid.clone(), deadline, payment_address.clone())
+            .request_to_pay(bid.clone(), deadline, rate, payment_address.clone())
             .await?;
         self.clowdercl
             .request_to_pay_ebill(bid, payment_address, block_id, previous_block_hash, amount)
@@ -288,7 +291,7 @@ impl Service {
 mod tests {
     use super::*;
     use crate::ebill::{MockClowderClient, MockRepository, MockVaultService, MockWildcatClient};
-    use bcr_common::{cashu, core::amount::ExchangeRate, core_tests, ecash::CurrencyUnit};
+    use bcr_common::{cashu, core_tests};
     use bcr_wdc_utils::signatures::test_utils as signatures_test;
     use mockall::predicate::eq;
 

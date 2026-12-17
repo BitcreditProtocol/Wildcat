@@ -42,6 +42,8 @@ pub enum Error {
     EbillClient(#[from] bcr_common::client::ebill::Error),
     #[error("bcr_common::wallet {0}")]
     BcrWallet(#[from] bcr_common::wallet::Error),
+    #[error("bcr_common::core::swap::wallet {0}")]
+    BcrSwapWallet(#[from] bcr_common::core::swap::wallet::Error),
     #[error("database error {0}")]
     DB(#[source] anyhow::Error),
     #[error("DHKE error: {0}")]
@@ -143,6 +145,7 @@ impl axum::response::IntoResponse for Error {
             }
             Error::EbillClient(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
             Error::BcrWallet(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
+            Error::BcrSwapWallet(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
             Error::DB(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
             Error::CdkDhke(e) => {
                 let v = BRError::Generic(e.to_string());

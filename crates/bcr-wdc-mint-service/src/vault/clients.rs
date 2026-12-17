@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bcr_common::{
     cashu,
-    client::{admin::clowder::Client as ClowderClient, core::Client as CoreClient},
+    client::admin::clowder::Client as ClowderClient,
     core::keys as core_keys,
     ecash,
     wire::{
@@ -91,6 +91,11 @@ impl vault::WildcatClient for WildcatCl {
         let now = time::OffsetDateTime::now_utc();
         let states = self.core.check_state(&ys, now).await?;
         Ok(states)
+    }
+
+    async fn keyset_info(&self, kid: cashu::Id) -> Result<ecash::KeySetInfo> {
+        let kinfo = self.core.info(kid).await?;
+        Ok(kinfo.into())
     }
 
     async fn keys(&self, kid: cashu::Id) -> Result<ecash::KeySet> {

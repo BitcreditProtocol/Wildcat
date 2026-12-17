@@ -133,48 +133,65 @@ impl DBQuotes {
             "SELECT qid, status.status as status, bill.sum AS sum, bill.unit AS unit, bill.maturity_date as maturity_date, submitted FROM type::table($table)",
         );
 
+        let ListFilters {
+            bill_maturity_date_from,
+            bill_maturity_date_to,
+            status,
+            bill_id,
+            bill_drawee_id,
+            bill_drawer_id,
+            bill_payer_id,
+            bill_holder_id,
+            bill_currency_unit,
+        } = &filters;
+
         let mut first = true;
 
         add_filter_statement!(
             statement,
             first,
-            filters.bill_maturity_date_from,
+            bill_maturity_date_from,
             "bill.maturity_date >= $bill_maturity_date_from"
         );
         add_filter_statement!(
             statement,
             first,
-            filters.bill_maturity_date_to,
+            bill_maturity_date_to,
             "bill.maturity_date <= $bill_maturity_date_to"
         );
-        let status = filters.status;
         add_filter_statement!(statement, first, status, "status.status == $status");
-        add_filter_statement!(statement, first, filters.bill_id, "bill.id == $bill_id");
+        add_filter_statement!(statement, first, bill_id, "bill.id == $bill_id");
         add_filter_statement!(
             statement,
             first,
-            filters.bill_drawee_id,
+            bill_drawee_id,
             "bill.drawee.node_id == $bill_drawee_id"
         );
         add_filter_statement!(
             statement,
             first,
-            filters.bill_drawer_id,
+            bill_drawer_id,
             "bill.drawer.node_id == $bill_drawer_id"
         );
         add_filter_statement!(
             statement,
             first,
-            filters.bill_payer_id,
+            bill_payer_id,
             "(bill.payee.Ident.node_id == $bill_payer_id OR bill.payee.Anon.node_id == $bill_payer_id)"
         );
+        add_filter_statement!(
+                statement,
+                first,
+                bill_holder_id,
+                "(bill.current_holder.Ident.node_id == $bill_holder_id OR bill.current_holder.Anon.node_id == $bill_holder_id)"
+            );
         #[allow(unused_assignments)]
         {
             add_filter_statement!(
                 statement,
                 first,
-                filters.bill_holder_id,
-                "(bill.current_holder.Ident.node_id == $bill_holder_id OR bill.current_holder.Anon.node_id == $bill_holder_id)"
+                bill_currency_unit,
+                "(bill.unit == $bill_currency_unit OR (bill.unit IS NULL AND $bill_currency_unit == 'sat'))"
             );
         }
         if let Some(sort) = sort {

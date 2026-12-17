@@ -397,31 +397,36 @@ impl persistence::Repository for DBQuotes {
         let mut qb: QueryBuilder<'_, sqlx::Postgres> = QueryBuilder::new(
             "SELECT qid, status, bill_sum, bill_unit, maturity_date FROM quote_quotes",
         );
+        let service::ListFilters {
+            bill_maturity_date_from,
+            bill_maturity_date_to,
+            status,
+            bill_id,
+            bill_drawer_id,
+            bill_drawee_id,
+            bill_payer_id,
+            bill_holder_id,
+            bill_currency_unit,
+        } = filters;
 
-        let first = add_filter_statement(
-            &mut qb,
-            true,
-            filters.bill_maturity_date_from,
-            "maturity_date >= ",
-        );
-        let first = add_filter_statement(
-            &mut qb,
-            first,
-            filters.bill_maturity_date_to,
-            "maturity_date <= ",
-        );
-        let status = filters.status.map(|s| s.to_string());
+        let first =
+            add_filter_statement(&mut qb, true, bill_maturity_date_from, "maturity_date >= ");
+        let first =
+            add_filter_statement(&mut qb, first, bill_maturity_date_to, "maturity_date <= ");
+        let status = status.map(|s| s.to_string());
         let first = add_filter_statement(&mut qb, first, status, "status = ");
-        let bid = filters.bill_id.as_ref().map(|id| id.to_string());
+        let bid = bill_id.as_ref().map(|id| id.to_string());
         let first = add_filter_statement(&mut qb, first, bid, "bill_id = ");
-        let drawer_id = filters.bill_drawer_id.as_ref().map(|id| id.to_string());
+        let drawer_id = bill_drawer_id.as_ref().map(|id| id.to_string());
         let first = add_filter_statement(&mut qb, first, drawer_id, "bill_drawer_id = ");
-        let drawee_id = filters.bill_drawee_id.as_ref().map(|id| id.to_string());
+        let drawee_id = bill_drawee_id.as_ref().map(|id| id.to_string());
         let first = add_filter_statement(&mut qb, first, drawee_id, "bill_drawee_id = ");
-        let payer_id = filters.bill_payer_id.as_ref().map(|id| id.to_string());
+        let payer_id = bill_payer_id.as_ref().map(|id| id.to_string());
         let first = add_filter_statement(&mut qb, first, payer_id, "bill_payer_id = ");
-        let holder_id = filters.bill_holder_id.as_ref().map(|id| id.to_string());
-        add_filter_statement(&mut qb, first, holder_id, "bill_holder_id = ");
+        let holder_id = bill_holder_id.as_ref().map(|id| id.to_string());
+        let first = add_filter_statement(&mut qb, first, holder_id, "bill_holder_id = ");
+        let currency_unit = bill_currency_unit.as_ref().map(|cu| cu.to_string());
+        add_filter_statement(&mut qb, first, currency_unit, "bill_unit = ");
         if let Some(sort) = sort {
             match sort {
                 service::SortOrder::BillMaturityDateAsc => {

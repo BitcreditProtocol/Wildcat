@@ -1,7 +1,11 @@
 // ----- standard library imports
 // ----- extra library imports
 use bcr_common::{
-    cashu, client::admin::core::BRError, core::BillId, ecash, wire::mint as wire_mint,
+    cashu,
+    client::admin::core::BRError,
+    core::{amount, BillId},
+    ecash,
+    wire::mint as wire_mint,
 };
 use uuid::Uuid;
 // ----- local imports
@@ -191,7 +195,7 @@ impl Service {
         &self,
         wdc_cl: &dyn WildcatClient,
         bid: BillId,
-        amount: bitcoin::Amount,
+        amount: amount::RatedAmount,
         deadline: TStamp,
     ) -> Result<()> {
         let (block_id, previous_block_hash) = wdc_cl.prepare_request_to_pay(bid.clone()).await?;
@@ -200,7 +204,12 @@ impl Service {
             .request_onchain_ebill_address(bid.clone(), block_id, previous_block_hash)
             .await?;
         let _bill_private_key = wdc_cl
-            .request_to_pay(bid.clone(), deadline, payment_address.clone())
+            .request_to_pay(
+                bid.clone(),
+                deadline,
+                amount.rate(),
+                payment_address.clone(),
+            )
             .await?;
         self.clowdercl
             .request_to_pay_ebill(bid, payment_address, block_id, previous_block_hash, amount)
