@@ -31,6 +31,7 @@ pub struct ListFilters {
     pub bill_drawer_id: Option<NodeId>,
     pub bill_payer_id: Option<NodeId>,
     pub bill_holder_id: Option<NodeId>,
+    pub bill_currency_unit: Option<ecash::CurrencyUnit>,
 }
 
 #[derive(Debug, Clone)]

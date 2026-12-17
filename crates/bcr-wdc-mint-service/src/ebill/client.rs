@@ -6,10 +6,10 @@ use bcr_common::{
     cashu,
     client::{
         admin::clowder::Client as ClowderRestClient, clowder::ClowderNatsClient,
-        core::Client as CoreClient, ebill::Client as EbillClient,
+        ebill::Client as EbillClient,
     },
     clowder::taproot,
-    core::{self, BillId},
+    core::{self, amount, BillId},
     ecash,
     wire::{bill as wire_bill, clowder as wire_clowder},
 };
@@ -66,14 +66,41 @@ impl ebill::ClowderClient for ClwdrCl {
         payment_address: bitcoin::Address,
         block_id: u64,
         previous_block_hash: bitcoin::hashes::sha256::Hash,
-        amount: bitcoin::Amount,
+        rated: amount::RatedAmount,
     ) -> Result<()> {
+        use bcr_common::rust_decimal::RoundingStrategy;
+        let amount = rated
+            .convert(RoundingStrategy::MidpointNearestEven)
+            .map_err(|e| {
+                Error::InvalidInput(bcr_common::client::core::BRError::Generic(e.to_string()))
+            })?;
+        // TODO: replace with associated function in bcr-common
+        let sats = match amount.unit.to_string().as_str() {
+            "sat" => bitcoin::Amount::from_sat(amount.amount),
+            "btc" => {
+                let sats = amount
+                    .to_rate(amount::ExchangeRate::btc_sat())
+                    .unwrap()
+                    .convert(RoundingStrategy::MidpointNearestEven)
+                    .unwrap();
+                bitcoin::Amount::from_sat(sats.amount)
+            }
+            _ => {
+                return Err(Error::InvalidInput(
+                    bcr_common::client::core::BRError::Generic(format!(
+                        "unsupported currency unit: {}",
+                        amount.unit
+                    )),
+                ))
+            }
+        };
+
         let req = wire_clowder::RequestToPayEbillRequest {
             bill_id: bid,
             payment_address: payment_address.into_unchecked(),
             block_id,
             previous_block_hash,
-            amount,
+            amount: sats,
         };
         let resp = wire_clowder::RequestToPayEbillResponse {};
         let _resp = self.nats.request_to_pay_bill(req, resp).await?;
@@ -128,7 +155,7 @@ impl ebill::ClowderClient for DummyClowderClient {
         _payment_address: bitcoin::Address,
         _block_id: u64,
         _previous_block_hash: bitcoin::hashes::sha256::Hash,
-        _amount: bitcoin::Amount,
+        _amount: amount::RatedAmount,
     ) -> Result<()> {
         Ok(())
     }
@@ -187,12 +214,13 @@ impl ebill::WildcatClient for WildcatCl {
         &self,
         bill_id: core::BillId,
         deadline: TStamp,
+        exchange_rate: amount::ExchangeRate,
         payment_address: bitcoin::Address,
     ) -> Result<secp256k1::SecretKey> {
         let request = wire_bill::RequestToPayBitcreditBillPayload {
             bill_id,
             deadline,
-            currency: ecash::DEFAULT_CURRENCY_UNIT,
+            exchange_rate,
             payment_address: payment_address.into_unchecked(),
         };
         let resp: wire_bill::RequestToPayBitcreditBillResponse =

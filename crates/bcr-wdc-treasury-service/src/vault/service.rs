@@ -2,7 +2,9 @@
 use std::collections::{HashMap, HashSet};
 // ----- extra library imports
 use bcr_common::{
-    cashu::{self, ProofsMethods}, core::{NodeId, signature::unblind_ecash_signature, swap::wallet as swap_wallet}, ecash,
+    cashu::{self, ProofsMethods},
+    core::{signature::unblind_ecash_signature, swap::wallet as swap_wallet, NodeId},
+    ecash,
 };
 use bcr_wdc_utils::keys as keys_utils;
 // ----- local imports
@@ -71,6 +73,7 @@ impl Service {
     /// through `store_proofs`, it is not among them
     async fn merge(
         &self,
+        _locked: &tokio::sync::MutexGuard<'_, ()>,
         unspent_ys: Vec<cashu::PublicKey>,
         now: TStamp,
     ) -> Result<Vec<cashu::Proof>> {
@@ -89,6 +92,9 @@ impl Service {
             kinfos.insert(kid, self.wdc_cl.keyset_info(kid).await?);
             keysets.insert(kid, self.wdc_cl.keys(kid).await?);
         }
+        // WARNING: merging only sats proofs
+        swappable
+            .retain(|p| kinfos.get(&p.keyset_id).unwrap().unit == ecash::DEFAULT_CURRENCY_UNIT);
         while swappable.len() > MERGE_THRESHOLD {
             // smallest proofs first, grouped by keyset: merged ones move towards the back and
             // leave room for the small proofs of the other keysets
@@ -141,31 +147,25 @@ impl Service {
     }
 
     pub async fn generate_token(&self, now: TStamp) -> Result<bcr_common::wallet::Token> {
-        let _locked = self.mergelock.lock().await;
+        let locked = self.mergelock.lock().await;
         let (unspent_ys, other_ys) = self.clean_local().await?;
         // core refuses to swap proofs that are not unspent, so only those are merged
-        let mut c_proofs = self.merge(unspent_ys, now).await?;
+        let mut c_proofs = self.merge(&locked, unspent_ys, now).await?;
         if !other_ys.is_empty() {
             c_proofs.extend(self.repo.load_proofs(other_ys).await?);
-        }
-        // merged proofs come back on the inputs' keysets, so these cover the whole loop
-        let kids: HashSet<cashu::Id> = c_proofs.iter().map(|p| p.keyset_id).collect();
-        let mut kinfos = HashMap::with_capacity(kids.len());
-        let mut keysets = HashMap::with_capacity(kids.len());
-        for kid in kids {
-            kinfos.insert(kid, self.wdc_cl.keyset_info(kid).await?);
-            keysets.insert(kid, self.wdc_cl.keys(kid).await?);
-
         }
         let proofs: Vec<_> = c_proofs
             .into_iter()
             .map(bcr_common::ecash::Proof::try_from)
             .collect::<std::result::Result<_, _>>()?;
         let memo = format!("Treasury token generated at {now}");
-        let token =
-            bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), ecash::DEFAULT_CURRENCY_UNIT.into(), Vec::new())
-                .with_mint_url(self.my_url.to_string())
-                .with_memo(memo);
+        let token = bcr_common::wallet::BitcrTokenV5::new(
+            self.mint_id.clone(),
+            ecash::DEFAULT_CURRENCY_UNIT.into(),
+            proofs,
+        )
+        .with_mint_url(self.my_url.to_string())
+        .with_memo(memo);
         Ok(token.into())
     }
 }
@@ -275,7 +275,7 @@ mod tests {
         wdc_cl
     }
 
-    fn vault_service(repo: VaultMap, mut wdc_cl: MockWildcatClient) -> Service {
+    fn vault_service(repo: VaultMap, wdc_cl: MockWildcatClient) -> Service {
         Service {
             repo: Box::new(repo),
             wdc_cl: Box::new(wdc_cl),
@@ -528,7 +528,7 @@ mod tests {
             core::generate_random_keypair().public_key(),
             bitcoin::Network::Regtest,
         );
-        let unit = cashu::CurrencyUnit::Custom(String::from("crsat"));
+        let unit = cashu::CurrencyUnit::Sat;
         let mut repo = MockRepository::new();
         let mut wdc_cl = MockWildcatClient::new();
         let ys = proofs.ys().unwrap();
@@ -550,7 +550,6 @@ mod tests {
         repo.expect_load_proofs()
             .times(1)
             .returning(move |_| Ok(loaded.clone()));
-        let expected_unit = unit.clone();
         let service = Service {
             repo: Box::new(repo),
             wdc_cl: Box::new(wdc_cl),

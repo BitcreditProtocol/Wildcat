@@ -1,7 +1,11 @@
 // ----- standard library imports
 // ----- extra library imports
 use async_trait::async_trait;
-use bcr_common::{cashu, core::BillId, ecash};
+use bcr_common::{
+    cashu,
+    core::{amount, BillId},
+    ecash,
+};
 use uuid::Uuid;
 // ----- local modules
 mod client;
@@ -58,6 +62,7 @@ pub trait WildcatClient: Send + Sync {
         &self,
         bid: BillId,
         expire: TStamp,
+        exchange_rate: amount::ExchangeRate,
         payment_address: bitcoin::Address,
     ) -> Result<secp256k1::SecretKey>;
     async fn is_bill_paid(&self, bid: BillId) -> Result<bool>;
@@ -83,7 +88,7 @@ pub trait ClowderClient: Send + Sync {
         payment_address: bitcoin::Address,
         block_id: u64,
         previous_block_hash: bitcoin::hashes::sha256::Hash,
-        amount: bitcoin::Amount,
+        amount: amount::RatedAmount,
     ) -> Result<()>;
 
     async fn request_onchain_ebill_address(
