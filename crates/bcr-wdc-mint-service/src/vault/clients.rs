@@ -92,9 +92,7 @@ impl vault::WildcatClient for WildcatCl {
         let states = self.core.check_state(&ys, now).await?;
         Ok(states)
     }
-    fn unit(&self) -> cashu::CurrencyUnit {
-        CoreClient::currency_unit().into()
-    }
+
     async fn keys(&self, kid: cashu::Id) -> Result<ecash::KeySet> {
         let keyset = self.core.keys(kid).await?;
         Ok(core_keys::to_keyset(&keyset, None))

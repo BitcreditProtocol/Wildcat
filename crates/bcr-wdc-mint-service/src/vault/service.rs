@@ -145,8 +145,9 @@ impl Service {
             .collect::<std::result::Result<_, ecash::Error>>()
             .map_err(|e| Error::InvalidInput(BRError::Generic(e.to_string())))?;
         let memo = format!("Treasury token generated at {now}");
+        // WARNING: empty token until we figure out how to handle multi-currency fees
         let token =
-            bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), wdc_cl.unit(), proofs)
+            bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), ecash::DEFAULT_CURRENCY_UNIT.into(), Vec::new())
                 .with_mint_url(self.my_url.to_string())
                 .with_memo(memo);
         Ok(token.into())
