@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bcr_common::{
     cashu,
-    client::{admin::clowder::Client as ClowderClient, core::Client as CoreClient},
+    client::admin::clowder::Client as ClowderClient,
     core::keys as core_keys,
     ecash,
     wire::{

@@ -130,6 +130,7 @@ impl Repository for QuotesIDMap {
                     bill_drawer_id,
                     bill_payer_id,
                     bill_holder_id,
+                    bill_currency_unit,
                 } = &filters;
                 if let Some(bill_maturity_date_from) = bill_maturity_date_from {
                     if quote.bill.maturity_date < *bill_maturity_date_from {
@@ -174,6 +175,11 @@ impl Repository for QuotesIDMap {
                         .unwrap_or(&quote.bill.payee)
                         .node_id();
                     if *holder_id != *bill_holder_id {
+                        return false;
+                    }
+                }
+                if let Some(bill_currency_unit) = bill_currency_unit {
+                    if quote.bill.sum.unit != *bill_currency_unit {
                         return false;
                     }
                 }
