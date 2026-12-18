@@ -3,10 +3,7 @@ use std::sync::Arc;
 // ----- extra library imports
 use axum::extract::{Json, Path, State};
 use bcr_common::{
-    cashu,
-    core::amount,
-    ecash,
-    rust_decimal::Decimal,
+    cashu, ecash,
     wire::{exchange as wire_exchange, treasury as wire_treasury},
 };
 // ----- local imports
@@ -24,17 +21,7 @@ pub async fn request_to_pay_ebill(
     State(ctrl): State<Arc<ebill::Service>>,
     Json(request): Json<wire_treasury::RequestToPayFromEBillRequest>,
 ) -> Result<Json<wire_treasury::RequestToPayFromEBillResponse>> {
-    let amount = amount::Amount {
-        amount: request.amount.to_sat(),
-        unit: ecash::CurrencyUnit::new("sat").unwrap(),
-    };
-    let identity_rate = amount::ExchangeRate {
-        rate: Decimal::ONE,
-        base: amount.unit,
-        quote: amount.unit,
-    };
-    let rated = amount.to_rate(identity_rate).unwrap();
-    ctrl.request_to_pay_ebill(request.ebill_id, rated, request.deadline)
+    ctrl.request_to_pay_ebill(request.ebill_id, request.amount.rate(), request.deadline)
         .await?;
     let response = wire_treasury::RequestToPayFromEBillResponse {};
     Ok(Json(response))

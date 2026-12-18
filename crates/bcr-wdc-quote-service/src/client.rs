@@ -46,7 +46,7 @@ impl WdcClient for WildcatCl {
         }
         let kinfo = self
             .core
-            .get_or_create_keyset_with_expiration(redemption_date)
+            .get_or_create_keyset_with_expiration(redemption_date, unit)
             .await?;
         Ok(kinfo.id.into())
     }

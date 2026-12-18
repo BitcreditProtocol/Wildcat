@@ -1,7 +1,11 @@
 // ----- standard library imports
 // ----- extra library imports
 use async_trait::async_trait;
-use bcr_common::{cashu, core::BillId, ecash};
+use bcr_common::{
+    cashu,
+    core::{amount, BillId},
+    ecash,
+};
 use uuid::Uuid;
 // ----- local modules
 mod client;
@@ -56,10 +60,11 @@ pub trait WildcatClient: Send + Sync {
         &self,
         bid: BillId,
         expire: TStamp,
+        exchange_rate: bcr_common::core::amount::ExchangeRate,
         payment_address: bitcoin::Address,
     ) -> Result<secp256k1::SecretKey>;
     async fn is_bill_paid(&self, bid: BillId) -> Result<bool>;
-    async fn get_bill_unit(&self, bid: BillId) -> Result<ecash::CurrencyUnit>;
+    async fn get_bill_amount(&self, bid: BillId) -> Result<amount::Amount>;
 }
 
 #[cfg_attr(test, mockall::automock)]

@@ -46,6 +46,7 @@ fn convert_into_list_params(params: wire_quotes::ListParam) -> (ListFilters, Opt
         bill_drawer_id,
         bill_payer_id,
         bill_holder_id,
+        bill_currency_unit,
         sort,
     } = params;
     let status = match status {
@@ -96,6 +97,7 @@ fn convert_into_list_params(params: wire_quotes::ListParam) -> (ListFilters, Opt
         bill_drawer_id,
         bill_payer_id,
         bill_holder_id,
+        bill_currency_unit,
     };
     (filters, sort)
 }
