@@ -159,6 +159,8 @@ struct SwapBlob {
     expiration: TStamp,
     inputs: Vec<String>,
     outputs: Vec<String>,
+    #[serde(default)]
+    fees: Option<Vec<cashu::BlindSignature>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -198,6 +200,7 @@ fn commitment_from_row(
         expiration: row.expiration,
         fp_digest: blob.fp_digest,
         signed: blob.signed,
+        fees: None,
     })
 }
 
@@ -477,6 +480,7 @@ impl persistence::Repository for Repository {
         &self,
         c_proofs: Vec<cashu::Proof>,
         signatures: Vec<persistence::StoredSignature>,
+        fees: Vec<cashu::BlindSignature>,
         commitment: schnorr::Signature,
     ) -> Result<()> {
         let mut proof_ys = Vec::with_capacity(c_proofs.len());
@@ -514,7 +518,8 @@ impl persistence::Repository for Repository {
                 'commitment', c.blob,
                 'expiration', c.expiration,
                 'inputs', COALESCE((SELECT jsonb_agg(p.y) FROM core_proofs p WHERE p.signature = c.signature), '[]'::jsonb),
-                'outputs', COALESCE((SELECT jsonb_agg(o.y) FROM core_commitment_outputs o WHERE o.signature = c.signature), '[]'::jsonb)
+                'outputs', COALESCE((SELECT jsonb_agg(o.y) FROM core_commitment_outputs o WHERE o.signature = c.signature), '[]'::jsonb),
+                'fees', $2::jsonb
             )
             FROM core_commitments c
             WHERE c.signature = $1
@@ -522,6 +527,7 @@ impl persistence::Repository for Repository {
             "#,
         )
         .bind(commitment.to_string())
+        .bind(Json(fees))
         .execute(&mut *tx)
         .await
         .map_err(|e| Error::CommitmentRepository(anyhow!(e)))?;
@@ -610,6 +616,7 @@ impl persistence::Repository for Repository {
                 expiration: blob.expiration,
                 fp_digest: commitment.fp_digest,
                 signed: commitment.signed,
+                fees: blob.fees,
             })
         })
         .transpose()

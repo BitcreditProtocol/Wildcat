@@ -195,6 +195,7 @@ impl persistence::Repository for Repository {
         &self,
         proofs: Vec<cashu::Proof>,
         signatures: Vec<persistence::StoredSignature>,
+        fees: Vec<cashu::BlindSignature>,
         commitment: schnorr::Signature,
     ) -> Result<()> {
         self.ensure_writable().await?;
@@ -211,6 +212,7 @@ impl persistence::Repository for Repository {
             )));
         };
         swap_entry.id = RecordId::from_table_key(SWAPS_TABLE, commitment.to_string());
+        swap_entry.fees = Some(fees);
         let mut proof_entries = Vec::with_capacity(proofs.len());
         let mut proof_ys = HashSet::with_capacity(proofs.len());
         for proof in proofs {
@@ -279,6 +281,7 @@ impl persistence::Repository for Repository {
             expiration: entry.expiration,
             fp_digest: entry.fp_digest,
             signed: entry.signed.into(),
+            fees: entry.fees,
         }))
     }
 
@@ -672,6 +675,8 @@ struct CommitmentDBEntry {
     wallet_key: cashu::PublicKey,
     fp_digest: [u8; 32],
     signed: SignatureOwner,
+    #[serde(default)]
+    fees: Option<Vec<cashu::BlindSignature>>,
 }
 
 /// A whole `commitments` row, as needed to re-insert it into another repository.
@@ -794,6 +799,7 @@ impl Repository {
             wallet_key,
             fp_digest,
             signed: signed.into(),
+            fees: None,
         };
         let mut query = self
             .db
@@ -853,6 +859,7 @@ impl Repository {
             expiration: commitment_entry.expiration,
             fp_digest: commitment_entry.fp_digest,
             signed: commitment_entry.signed.into(),
+            fees: None,
         })
     }
 

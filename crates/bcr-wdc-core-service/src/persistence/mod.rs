@@ -46,6 +46,7 @@ pub trait Repository: Send + Sync {
         &self,
         proofs: Vec<cashu::Proof>,
         signatures: Vec<StoredSignature>,
+        fees: Vec<cashu::BlindSignature>,
         commitment: schnorr::Signature,
     ) -> Result<()>;
     async fn swap_load(&self, commitment: &schnorr::Signature) -> Result<Option<StoredCommitment>>;
@@ -98,6 +99,7 @@ pub struct StoredCommitment {
     pub expiration: TStamp,
     pub fp_digest: [u8; 32],
     pub signed: SignatureOwner,
+    pub fees: Option<Vec<cashu::BlindSignature>>,
 }
 
 #[cfg(test)]
@@ -1285,9 +1287,14 @@ mod tests {
         let (proofs, blinds, stored_signatures, commitment) =
             swap_finalization_fixture(&[cashu::Amount::from(16_u64)]);
         store_swap_commitment(&db, proofs.clone(), blinds.clone(), commitment).await;
-        db.swap_finalize(proofs.clone(), stored_signatures.clone(), commitment)
-            .await
-            .unwrap();
+        db.swap_finalize(
+            proofs.clone(),
+            stored_signatures.clone(),
+            vec![],
+            commitment,
+        )
+        .await
+        .unwrap();
         let result = db
             .proofs_contains(proofs.first().unwrap().y().unwrap())
             .await
@@ -1316,12 +1323,13 @@ mod tests {
         assert!(db.swap_load(&commitment).await.unwrap().is_none());
         store_swap_commitment(&db, proofs.clone(), blinds.clone(), commitment).await;
         assert!(db.swap_load(&commitment).await.unwrap().is_none());
-        db.swap_finalize(proofs.clone(), stored_signatures, commitment)
+        db.swap_finalize(proofs.clone(), stored_signatures, vec![], commitment)
             .await
             .unwrap();
         let swap = db.swap_load(&commitment).await.unwrap().unwrap();
         assert_eq!(swap.fp_digest, [0u8; 32]);
         assert_eq!(swap.signed, SignatureOwner::Unsigned);
+        assert_eq!(swap.fees, Some(vec![]));
         assert_eq!(swap.outputs.len(), blinds.len());
         assert_eq!(swap.inputs.len(), proofs.len());
         assert!(blinds
@@ -1345,7 +1353,12 @@ mod tests {
         store_swap_commitment(&db, proofs.clone(), blinds.clone(), commitment).await;
         db.proofs_insert(proofs.clone()).await.unwrap();
         let result = db
-            .swap_finalize(proofs.clone(), stored_signatures.clone(), commitment)
+            .swap_finalize(
+                proofs.clone(),
+                stored_signatures.clone(),
+                vec![],
+                commitment,
+            )
             .await;
         assert!(result.is_err());
         let result = db.signature_load(&blinds[0]).await.unwrap();
@@ -1375,7 +1388,7 @@ mod tests {
         .await
         .unwrap();
         let result = db
-            .swap_finalize(proofs.clone(), stored_signatures, commitment)
+            .swap_finalize(proofs.clone(), stored_signatures, vec![], commitment)
             .await;
         assert!(result.is_err());
         let result = db.proofs_contains(proofs[0].y().unwrap()).await.unwrap();

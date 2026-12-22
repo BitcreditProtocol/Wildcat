@@ -345,29 +345,28 @@ impl Service {
         let wallet_key = request.wallet_key;
         let fp_digest = request.inputs.attestation.fp_digest;
         self.reserve(ys.clone(), expiry).await?;
-        let committed: Result<_> = async {
-            let (content, commitment) = self.clowder.commit_to_swap(request).await?;
-            self.repository
-                .commitment_store(
-                    ys.clone(),
-                    bs,
-                    expiry,
-                    wallet_key.into(),
-                    commitment,
-                    fp_digest,
-                    signed,
-                )
-                .await
-                .inspect_err(|error| tracing::error!("failed to store commitment: {error}"))?;
-            Ok((content, commitment))
-        }
-        .await;
-        if committed.is_err() {
-            if let Err(error) = self.repository.ys_release(ys, expiry).await {
-                tracing::error!("failed to release reservation: {error}");
+        let (content, commitment) = match self.clowder.commit_to_swap(request).await {
+            Ok(committed) => committed,
+            Err(error) => {
+                if let Err(release_error) = self.repository.ys_release(ys, expiry).await {
+                    tracing::error!("failed to release reservation: {release_error}");
+                }
+                return Err(error);
             }
-        }
-        committed
+        };
+        self.repository
+            .commitment_store(
+                ys,
+                bs,
+                expiry,
+                wallet_key.into(),
+                commitment,
+                fp_digest,
+                signed,
+            )
+            .await
+            .inspect_err(|error| tracing::error!("failed to store commitment: {error}"))?;
+        Ok((content, commitment))
     }
 
     pub async fn swap(
@@ -434,7 +433,12 @@ impl Service {
             .collect::<Vec<_>>();
         stored_signatures.extend(fees.stored_signatures);
         self.repository
-            .swap_finalize(c_inputs.clone(), stored_signatures, commitment)
+            .swap_finalize(
+                c_inputs.clone(),
+                stored_signatures,
+                fees.signatures.clone(),
+                commitment,
+            )
             .await?;
         let (stored, signalled) = tokio::join!(
             treasury.store_proofs(fees.proofs),
@@ -474,6 +478,17 @@ impl Service {
                 Error::ResourceNotFound(RNFError::Generic(blind.blinded_secret.to_string()))
             })?;
             signatures.push(signature);
+        }
+        if let Some(fees) = executed.fees {
+            self.clowder
+                .signal_swap_event(
+                    inputs.to_vec(),
+                    outputs.to_vec(),
+                    fees,
+                    commitment,
+                    signatures.clone(),
+                )
+                .await?;
         }
         Ok(signatures)
     }
@@ -759,7 +774,7 @@ mod tests {
         let mut clowder = MockClowderClient::new();
         clowder
             .expect_signal_swap_event()
-            .times(1)
+            .times(2)
             .returning(|_, _, _, _, _| Ok(()));
         let mut treasury = MockTreasuryService::new();
         treasury
@@ -789,6 +804,51 @@ mod tests {
             .unwrap();
 
         assert_eq!(replayed, signatures);
+    }
+
+    #[tokio::test]
+    async fn swap_replay_signals_clowder_again_after_a_failed_signal() {
+        let repository = Arc::new(inmemory::Repository::default());
+        let (_, c_proofs, c_outputs, commitment, now) = prepare_swap(&repository).await;
+        let mut clowder = MockClowderClient::new();
+        let mut seq = mockall::Sequence::new();
+        clowder
+            .expect_signal_swap_event()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _, _, _, _| Err(Error::ServiceUnavailable));
+        clowder
+            .expect_signal_swap_event()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _, _, _, _| Ok(()));
+        let mut treasury = MockTreasuryService::new();
+        treasury
+            .expect_store_proofs()
+            .times(1)
+            .returning(|_| Ok(()));
+        let service = service(repository.clone(), clowder);
+        let proofs = c_proofs
+            .iter()
+            .cloned()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect::<Vec<_>>();
+        let outputs = c_outputs
+            .iter()
+            .cloned()
+            .map(|b| ecash::BlindedMessage::try_from(b).unwrap())
+            .collect::<Vec<_>>();
+        let failed = service
+            .swap(&treasury, proofs.clone(), outputs.clone(), commitment, now)
+            .await;
+        assert!(failed.is_err());
+
+        let later = now + time::Duration::hours(2);
+        let replayed = service
+            .swap(&treasury, proofs, outputs, commitment, later)
+            .await;
+
+        assert!(replayed.is_ok());
     }
 
     #[tokio::test]
@@ -859,11 +919,15 @@ mod tests {
             .times(1)
             .returning(|_| Err(Error::ServiceUnavailable));
         let service = service(repository.clone(), clowder);
-        let proofs = c_proofs.iter().cloned().map(From::from).collect::<Vec<_>>();
+        let proofs = c_proofs
+            .iter()
+            .cloned()
+            .map(|p| ecash::Proof::try_from(p).unwrap())
+            .collect::<Vec<_>>();
         let outputs = c_outputs
             .iter()
             .cloned()
-            .map(From::from)
+            .map(|b| ecash::BlindedMessage::try_from(b).unwrap())
             .collect::<Vec<_>>();
 
         let result = service
@@ -959,6 +1023,33 @@ mod tests {
 
         assert!(matches!(result, Err(Error::ServiceUnavailable)));
         assert_eq!(repository.ys_contains(&ys).await.unwrap(), vec![false]);
+    }
+
+    #[tokio::test]
+    async fn commit_to_swap_keeps_reservation_when_the_commitment_cannot_be_stored() {
+        let repository = Arc::new(inmemory::Repository::default());
+        let (first, _, now) = prepare_commit(&repository).await;
+        let (second, second_ys, _) = prepare_commit(&repository).await;
+        let mut clowder = MockClowderClient::new();
+        clowder
+            .expect_authenticate_attestation()
+            .returning(|_, _| Ok(()));
+        clowder.expect_commit_to_swap().times(2).returning(|_| {
+            Ok((
+                String::new(),
+                schnorr::Signature::from_slice(&[9u8; 64]).unwrap(),
+            ))
+        });
+        let service = service(repository.clone(), clowder);
+
+        service.commit_to_swap(first, now).await.unwrap();
+        let result = service.commit_to_swap(second, now).await;
+
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        assert_eq!(
+            repository.ys_contains(&second_ys).await.unwrap(),
+            vec![true]
+        );
     }
 
     // Expired exchange eCash is burned as issued: no witness, so only the mint signature is checked.
