@@ -166,6 +166,7 @@ impl persistence::Repository for Repository {
         &self,
         proofs: Vec<cashu::Proof>,
         signatures: Vec<persistence::StoredSignature>,
+        fees: Vec<cashu::BlindSignature>,
         commitment: schnorr::Signature,
     ) -> Result<()> {
         const CONFLICT_MSG: &str = "inputs already spent";
@@ -223,6 +224,7 @@ impl persistence::Repository for Repository {
                 expiration,
                 fp_digest,
                 signed,
+                fees: Some(fees),
             },
         );
         Ok(())
@@ -323,6 +325,7 @@ impl persistence::Repository for Repository {
             expiration: comm.2,
             fp_digest: comm.4,
             signed: comm.5,
+            fees: None,
         })
     }
 
@@ -363,6 +366,16 @@ impl persistence::Repository for Repository {
         }
         for input in inputs {
             locked.insert(input, deadline);
+        }
+        Ok(())
+    }
+
+    async fn ys_release(&self, inputs: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()> {
+        let mut locked = self.reserved_ys.write().unwrap();
+        for input in &inputs {
+            if locked.get(input) == Some(&deadline) {
+                locked.remove(input);
+            }
         }
         Ok(())
     }

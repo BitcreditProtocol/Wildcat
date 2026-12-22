@@ -41,6 +41,7 @@ pub trait Repository: Send + Sync {
         &self,
         proofs: Vec<cashu::Proof>,
         signatures: Vec<StoredSignature>,
+        fees: Vec<cashu::BlindSignature>,
         commitment: schnorr::Signature,
     ) -> Result<()>;
     async fn swap_load(&self, commitment: &schnorr::Signature) -> Result<Option<StoredCommitment>>;
@@ -63,6 +64,7 @@ pub trait Repository: Send + Sync {
     async fn commitment_delete(&self, commitment: schnorr::Signature) -> Result<()>;
     async fn commitment_clean_expired(&self, now: TStamp) -> Result<()>;
     async fn ys_store(&self, inputs: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()>;
+    async fn ys_release(&self, inputs: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()>;
     async fn ys_contains(&self, inputs: &[cashu::PublicKey]) -> Result<Vec<bool>>;
     async fn ys_clean_expired(&self, now: TStamp) -> Result<()>;
     // no need to delete as inputs can only end up being burnt, and they will appear as spent in
@@ -89,6 +91,7 @@ pub struct StoredCommitment {
     pub expiration: TStamp,
     pub fp_digest: [u8; 32],
     pub signed: SignatureOwner,
+    pub fees: Option<Vec<cashu::BlindSignature>>,
 }
 
 #[cfg(test)]
@@ -629,7 +632,9 @@ mod tests {
         let fresh_y = random_cdk_pks(1).pop().unwrap();
         let expiration = TStamp::from_unix_timestamp(100000).unwrap();
         db.proofs_insert(vec![proof]).await.unwrap();
-        db.ys_store(vec![reserved_y], expiration).await.unwrap();
+        db.ys_store(vec![reserved_y], expiration + time::Duration::seconds(1))
+            .await
+            .unwrap();
 
         for unavailable_y in [spent_y, reserved_y] {
             let signature = signatures_test::random_schnorr_signature();
@@ -652,6 +657,31 @@ mod tests {
             ));
             assert!(!db.commitment_contains_inputs(&[fresh_y]).await.unwrap());
         }
+    }
+
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_sqlx_commitment_store_claims_own_reservation(pool: ::sqlx::PgPool) {
+        let db = sqlx::Repository::from_pool(pool);
+        let reserved_y = random_cdk_pks(1).pop().unwrap();
+        let fresh_y = random_cdk_pks(1).pop().unwrap();
+        let expiration = TStamp::from_unix_timestamp(100000).unwrap();
+        db.ys_store(vec![reserved_y], expiration).await.unwrap();
+
+        db.commitment_store(
+            vec![reserved_y, fresh_y],
+            random_cdk_pks(1),
+            expiration,
+            random_wallet_key(),
+            signatures_test::random_schnorr_signature(),
+            [0_u8; 32],
+            SignatureOwner::Unsigned,
+        )
+        .await
+        .unwrap();
+
+        assert!(db.commitment_contains_inputs(&[reserved_y]).await.unwrap());
+        assert_eq!(db.ys_contains(&[reserved_y]).await.unwrap(), vec![false]);
     }
 
     #[::sqlx::test(migrations = "../../migrations")]
@@ -1128,6 +1158,28 @@ mod tests {
         assert_eq!(result, vec![true]);
     }
 
+    #[tokio::test]
+    async fn test_reservedysrepo_release() {
+        let db = init_memmap_db();
+        reservedysrepo_release(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_reservedysrepo_release_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::Repository::from_pool(pool);
+        reservedysrepo_release(db).await;
+    }
+    async fn reservedysrepo_release(db: impl Repository) {
+        let inputs = random_cdk_pks(2);
+        let own = TStamp::from_unix_timestamp(100000).unwrap();
+        let other = TStamp::from_unix_timestamp(200000).unwrap();
+        db.ys_store(vec![inputs[0]], own).await.unwrap();
+        db.ys_store(vec![inputs[1]], other).await.unwrap();
+        db.ys_release(inputs.clone(), own).await.unwrap();
+        let result = db.ys_contains(&inputs).await.unwrap();
+        assert_eq!(result, vec![false, true]);
+    }
+
     fn swap_finalization_fixture(
         amounts: &[cashu::Amount],
     ) -> (
@@ -1193,9 +1245,14 @@ mod tests {
         let (proofs, blinds, stored_signatures, commitment) =
             swap_finalization_fixture(&[cashu::Amount::from(16_u64)]);
         store_swap_commitment(&db, proofs.clone(), blinds.clone(), commitment).await;
-        db.swap_finalize(proofs.clone(), stored_signatures.clone(), commitment)
-            .await
-            .unwrap();
+        db.swap_finalize(
+            proofs.clone(),
+            stored_signatures.clone(),
+            vec![],
+            commitment,
+        )
+        .await
+        .unwrap();
         let result = db
             .proofs_contains(proofs.first().unwrap().y().unwrap())
             .await
@@ -1223,12 +1280,13 @@ mod tests {
         assert!(db.swap_load(&commitment).await.unwrap().is_none());
         store_swap_commitment(&db, proofs.clone(), blinds.clone(), commitment).await;
         assert!(db.swap_load(&commitment).await.unwrap().is_none());
-        db.swap_finalize(proofs.clone(), stored_signatures, commitment)
+        db.swap_finalize(proofs.clone(), stored_signatures, vec![], commitment)
             .await
             .unwrap();
         let swap = db.swap_load(&commitment).await.unwrap().unwrap();
         assert_eq!(swap.fp_digest, [0u8; 32]);
         assert_eq!(swap.signed, SignatureOwner::Unsigned);
+        assert_eq!(swap.fees, Some(vec![]));
         assert_eq!(swap.outputs.len(), blinds.len());
         assert_eq!(swap.inputs.len(), proofs.len());
         assert!(blinds
@@ -1243,7 +1301,7 @@ mod tests {
         let (proofs, blinds, stored_signatures, commitment) =
             swap_finalization_fixture(&[cashu::Amount::from(16_u64)]);
         store_swap_commitment(&db, proofs.clone(), blinds.clone(), commitment).await;
-        db.swap_finalize(proofs, stored_signatures, commitment)
+        db.swap_finalize(proofs, stored_signatures, vec![], commitment)
             .await
             .unwrap();
         let expected = db.swap_load(&commitment).await.unwrap().unwrap();
@@ -1279,7 +1337,12 @@ mod tests {
         store_swap_commitment(&db, proofs.clone(), blinds.clone(), commitment).await;
         db.proofs_insert(proofs.clone()).await.unwrap();
         let result = db
-            .swap_finalize(proofs.clone(), stored_signatures.clone(), commitment)
+            .swap_finalize(
+                proofs.clone(),
+                stored_signatures.clone(),
+                vec![],
+                commitment,
+            )
             .await;
         assert!(result.is_err());
         let result = db.signature_load(&blinds[0]).await.unwrap();
@@ -1305,7 +1368,7 @@ mod tests {
             .await
             .unwrap();
         let result = db
-            .swap_finalize(proofs.clone(), stored_signatures, commitment)
+            .swap_finalize(proofs.clone(), stored_signatures, vec![], commitment)
             .await;
         assert!(result.is_err());
         let result = db.proofs_contains(proofs[0].y().unwrap()).await.unwrap();

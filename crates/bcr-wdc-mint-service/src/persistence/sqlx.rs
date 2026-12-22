@@ -172,6 +172,8 @@ struct SwapBlobV1 {
     expiration: TStamp,
     inputs: Vec<String>,
     outputs: Vec<String>,
+    #[serde(default)]
+    fees: Option<Vec<cashu::BlindSignature>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -211,6 +213,7 @@ fn commitment_from_row(
         expiration: row.expiration,
         fp_digest: blob.fp_digest,
         signed: blob.signed,
+        fees: None,
     })
 }
 
@@ -530,6 +533,7 @@ impl persistence::Repository for Repository {
         &self,
         c_proofs: Vec<cashu::Proof>,
         signatures: Vec<persistence::StoredSignature>,
+        fees: Vec<cashu::BlindSignature>,
         commitment: schnorr::Signature,
     ) -> Result<()> {
         let mut proof_ys = Vec::with_capacity(c_proofs.len());
@@ -573,6 +577,7 @@ impl persistence::Repository for Repository {
             expiration: row.expiration,
             inputs,
             outputs,
+            fees: Some(fees),
         }))
         .map_err(|e| Error::CommitmentRepository(anyhow!(e)))?;
         sqlx::query!(
@@ -672,6 +677,7 @@ impl persistence::Repository for Repository {
                 expiration: blob.expiration,
                 fp_digest: commitment.fp_digest,
                 signed: commitment.signed,
+                fees: blob.fees,
             })
         })
         .transpose()
@@ -816,10 +822,14 @@ impl persistence::Repository for Repository {
                 r#"
                 INSERT INTO core_proofs (y, signature)
                 SELECT * FROM UNNEST($1::text[], $2::text[])
-                ON CONFLICT (y) DO NOTHING
+                ON CONFLICT (y) DO UPDATE
+                SET signature = EXCLUDED.signature, deadline = NULL
+                WHERE core_proofs.signature IS NULL AND core_proofs.blob IS NULL
+                    AND core_proofs.deadline = $3::timestamptz
                 "#,
                 &input_keys,
-                &signatures
+                &signatures,
+                row.expiration
             )
             .execute(&mut *tx)
             .await
@@ -979,6 +989,26 @@ impl persistence::Repository for Repository {
         tx.commit()
             .await
             .map_err(|e| Error::ReservedYsRepository(anyhow!(e)))?;
+        Ok(())
+    }
+
+    async fn ys_release(&self, inputs: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let y_strs: Vec<String> = inputs.iter().map(ToString::to_string).collect();
+        sqlx::query!(
+            r#"
+            DELETE FROM core_proofs
+            WHERE y = ANY($1::text[]) AND deadline = $2::timestamptz
+                AND signature IS NULL AND blob IS NULL
+            "#,
+            &y_strs,
+            deadline
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::ReservedYsRepository(anyhow!(e)))?;
         Ok(())
     }
 
