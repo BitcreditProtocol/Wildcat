@@ -31,11 +31,16 @@ pub struct ClwdrCl {
 
 #[async_trait]
 impl ebill::ClowderClient for ClwdrCl {
-    async fn register_ebill(&self, bid: BillId, amount: u64) -> Result<()> {
+    async fn register_ebill(
+        &self,
+        bid: BillId,
+        amount: u64,
+        unit: ecash::CurrencyUnit,
+    ) -> Result<()> {
         let request = wire_clowder::RegisterEbillRequest {
             bill_id: bid,
             amount,
-            unit: None,
+            unit: Some(cashu::CurrencyUnit::from(unit)),
         };
         let response = wire_clowder::RegisterEbillResponse {};
         let _resp = self.nats.register_ebill(request, response).await?;

@@ -70,7 +70,12 @@ pub trait WildcatClient: Send + Sync {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ClowderClient: Send + Sync {
-    async fn register_ebill(&self, bid: BillId, amount: u64) -> Result<()>;
+    async fn register_ebill(
+        &self,
+        bid: BillId,
+        amount: u64,
+        unit: ecash::CurrencyUnit,
+    ) -> Result<()>;
 
     async fn minting_ebill(
         &self,
