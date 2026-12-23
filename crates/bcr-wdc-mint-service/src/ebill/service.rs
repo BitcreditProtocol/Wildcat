@@ -1182,12 +1182,11 @@ mod tests {
                 rate.base == usd && rate.quote == ecash::CurrencyUnit::default()
             })
             .returning(|_, _, _, _| Ok(bcr_common::core::generate_random_keypair().secret_key()));
+        // $1.00 at 1005.1 usd per btc is 99492.587... sats
         clowdercl
             .expect_request_to_pay_ebill()
             .times(1)
-            .withf(|_, _, _, _, amount| {
-                amount.amount == 100 && amount.unit() != amount.other_unit()
-            })
+            .withf(|_, _, _, _, amount| *amount == bitcoin::Amount::from_sat(99_493))
             .returning(|_, _, _, _, _| Ok(()));
         let service = Service {
             clowdercl: Box::new(clowdercl),
