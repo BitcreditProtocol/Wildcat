@@ -182,6 +182,35 @@ impl From<MintStatusDBEntry> for onchain::MintStatus {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MintReclaimDBEntry {
+    outputs: Vec<cashu::BlindedMessage>,
+    signature: String,
+    issued: bitcoin::Amount,
+    credited: bitcoin::Amount,
+}
+impl From<onchain::MintReclaim> for MintReclaimDBEntry {
+    fn from(reclaim: onchain::MintReclaim) -> Self {
+        Self {
+            outputs: reclaim.outputs,
+            signature: reclaim.signature.to_string(),
+            issued: reclaim.issued,
+            credited: reclaim.credited,
+        }
+    }
+}
+impl From<MintReclaimDBEntry> for onchain::MintReclaim {
+    fn from(entry: MintReclaimDBEntry) -> Self {
+        Self {
+            outputs: entry.outputs,
+            signature: secp256k1::schnorr::Signature::from_str(&entry.signature)
+                .expect("signature <--> String"),
+            issued: entry.issued,
+            credited: entry.credited,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct OnChainMintOperationDBEntry {
     qid: Uuid,
     kid: cashu::Id,
@@ -189,6 +218,10 @@ struct OnChainMintOperationDBEntry {
     target: bitcoin::Amount,
     #[serde(with = "time::serde::rfc3339")]
     expiry: crate::TStamp,
+    #[serde(default)]
+    wallet_key: Option<String>,
+    #[serde(default)]
+    reclaim: Option<MintReclaimDBEntry>,
     status: MintStatusDBEntry,
 }
 impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
@@ -199,6 +232,8 @@ impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
             recipient: op.recipient,
             target: op.target,
             expiry: op.expiry,
+            wallet_key: op.wallet_key.map(|key| key.to_string()),
+            reclaim: op.reclaim.map(Into::into),
             status: op.status.into(),
         }
     }
@@ -211,6 +246,10 @@ impl From<OnChainMintOperationDBEntry> for onchain::MintOperation {
             recipient: op.recipient,
             target: op.target,
             expiry: op.expiry,
+            wallet_key: op
+                .wallet_key
+                .map(|key| secp256k1::PublicKey::from_str(&key).expect("wallet_key <--> String")),
+            reclaim: op.reclaim.map(Into::into),
             status: op.status.into(),
         }
     }
@@ -351,22 +390,6 @@ impl DBOnChain {
         Ok(Self { db: db_connection })
     }
 
-    async fn mintops_mark_expired(&self, now: TStamp) -> SurrealResult<()> {
-        self.db
-            .query(
-                "
-            UPDATE type::table($table)
-            SET status = $expired
-            WHERE status != $expired AND expiry < $now
-            ",
-            )
-            .bind(("table", Self::MINTS_TABLE))
-            .bind(("expired", onchain::MintStatus::Expired))
-            .bind(("now", bcr_wdc_utils::surreal::tstamp_param(now)))
-            .await?;
-        Ok(())
-    }
-
     async fn meltops_mark_expired(&self, now: TStamp) -> SurrealResult<()> {
         self.db
             .query(
@@ -466,11 +489,8 @@ impl onchain::Repository for DBOnChain {
             .ok_or_else(|| Error::ResourceNotFound(qid.to_string()))
     }
 
-    async fn list_pending_mintops(&self, now: TStamp) -> Result<Vec<Uuid>> {
+    async fn list_pending_mintops(&self) -> Result<Vec<Uuid>> {
         ensure_writable(&self.db, Self::MIGRATION_KEY).await?;
-        self.mintops_mark_expired(now)
-            .await
-            .map_err(|e| Error::DB(anyhow!(e)))?;
         let entry: Vec<Uuid> = self
             .db
             .query("SELECT qid FROM type::table($table) WHERE status.status == $status")
@@ -481,6 +501,47 @@ impl onchain::Repository for DBOnChain {
             .take("qid")
             .map_err(|e| Error::DB(anyhow!(e)))?;
         Ok(entry)
+    }
+
+    async fn start_mint_reclaim(&self, qid: Uuid, reclaim: onchain::MintReclaim) -> Result<()> {
+        ensure_writable(&self.db, Self::MIGRATION_KEY).await?;
+        let entry: Option<OnChainMintOperationDBEntry> = self
+            .db
+            .query("UPDATE $rid SET reclaim = $reclaim WHERE !reclaim")
+            .bind(("rid", RecordId::from_table_key(Self::MINTS_TABLE, qid)))
+            .bind(("reclaim", MintReclaimDBEntry::from(reclaim)))
+            .await
+            .map_err(|e| Error::DB(anyhow!(e)))?
+            .take(0)
+            .map_err(|e| Error::DB(anyhow!(e)))?;
+        if entry.is_none() {
+            return Err(Error::InvalidInput(format!(
+                "mintop {qid} cannot start a reclaim"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn finish_mint_reclaim(&self, qid: Uuid) -> Result<()> {
+        ensure_writable(&self.db, Self::MIGRATION_KEY).await?;
+        self.db
+            .query("UPDATE $rid SET reclaim = NONE")
+            .bind(("rid", RecordId::from_table_key(Self::MINTS_TABLE, qid)))
+            .await
+            .map_err(|e| Error::DB(anyhow!(e)))?
+            .check()
+            .map_err(|e| Error::DB(anyhow!(e)))?;
+        Ok(())
+    }
+
+    async fn list_unfinished_mint_reclaims(&self) -> Result<Vec<Uuid>> {
+        self.db
+            .query("SELECT qid FROM type::table($table) WHERE reclaim")
+            .bind(("table", Self::MINTS_TABLE))
+            .await
+            .map_err(|e| Error::DB(anyhow!(e)))?
+            .take("qid")
+            .map_err(|e| Error::DB(anyhow!(e)))
     }
 
     async fn update_mintop_status(&self, qid: Uuid, status: onchain::MintStatus) -> Result<()> {

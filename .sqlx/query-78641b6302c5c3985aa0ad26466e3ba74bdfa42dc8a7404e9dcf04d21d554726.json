@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE treasury_onchain_mint_ops\n                    SET status = $3,\n                        blob = jsonb_set(blob, '{data,signatures}', to_jsonb($2::jsonb), true)\n                    WHERE qid = $1 AND blob->>'version' IN ('V1', 'V2')\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "78641b6302c5c3985aa0ad26466e3ba74bdfa42dc8a7404e9dcf04d21d554726"
+}

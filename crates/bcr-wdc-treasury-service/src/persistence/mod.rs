@@ -920,6 +920,15 @@ mod tests {
         onchain_update_mintop_status(db).await;
     }
     async fn onchain_update_mintop_status(db: impl onchain::Repository) {
+        let wallet_key = core::generate_random_keypair().public_key();
+        for wallet_key in [None, Some(wallet_key)] {
+            update_mintop_to_paid(&db, wallet_key).await;
+        }
+    }
+    async fn update_mintop_to_paid(
+        db: &impl onchain::Repository,
+        wallet_key: Option<secp256k1::PublicKey>,
+    ) {
         let keys = core_tests::generate_random_ecash_keyset();
         let kid = keys.0.id;
         let amounts = vec![cashu::Amount::from(100u64)];
@@ -934,6 +943,8 @@ mod tests {
             target: bitcoin::Amount::ZERO,
             recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
             expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            wallet_key,
+            reclaim: None,
             status: onchain::MintStatus::Pending { blinds },
         };
         db.store_mintop(op.clone()).await.unwrap();
@@ -947,10 +958,97 @@ mod tests {
         };
         db.update_mintop_status(op.qid, status).await.unwrap();
         let res = db.load_mintop(op.qid).await.unwrap();
+        assert_eq!(res.wallet_key, wallet_key);
         let onchain::MintStatus::Paid { signatures: loaded } = res.status else {
             panic!("expected Paid status");
         };
         assert_eq!(loaded, signatures);
+    }
+
+    #[tokio::test]
+    async fn test_onchain_store_mintop_refuses_a_reused_quote_id() {
+        let db = init_surreal_onchain_db().await;
+        onchain_store_mintop_refuses_a_reused_quote_id(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_onchain_store_mintop_refuses_a_reused_quote_id_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBOnChain::from_pool(pool);
+        onchain_store_mintop_refuses_a_reused_quote_id(db).await;
+    }
+    async fn onchain_store_mintop_refuses_a_reused_quote_id(db: impl onchain::Repository) {
+        let wallet_key = core::generate_random_keypair().public_key();
+        let op = onchain::MintOperation {
+            qid: core::mint::quote_id(&wallet_key),
+            kid: core_tests::generate_random_ecash_keyset().0.id.into(),
+            target: bitcoin::Amount::from_sat(100),
+            recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
+            expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            wallet_key: Some(wallet_key),
+            reclaim: None,
+            status: onchain::MintStatus::Pending { blinds: vec![] },
+        };
+        db.store_mintop(op.clone()).await.unwrap();
+        let reused = onchain::MintOperation {
+            target: bitcoin::Amount::from_sat(200),
+            ..op.clone()
+        };
+
+        assert!(db.store_mintop(reused).await.is_err());
+        assert_eq!(db.load_mintop(op.qid).await.unwrap().target, op.target);
+    }
+
+    #[tokio::test]
+    async fn test_onchain_one_unfinished_mint_reclaim_per_quote() {
+        let db = init_surreal_onchain_db().await;
+        onchain_one_unfinished_mint_reclaim_per_quote(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_onchain_one_unfinished_mint_reclaim_per_quote_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBOnChain::from_pool(pool);
+        onchain_one_unfinished_mint_reclaim_per_quote(db).await;
+    }
+    async fn onchain_one_unfinished_mint_reclaim_per_quote(db: impl onchain::Repository) {
+        let wallet_key = core::generate_random_keypair().public_key();
+        let kid = core_tests::generate_random_ecash_keyset().0.id;
+        let qid = core::mint::quote_id(&wallet_key);
+        let op = onchain::MintOperation {
+            qid,
+            kid: kid.into(),
+            target: bitcoin::Amount::from_sat(100),
+            recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
+            expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            wallet_key: Some(wallet_key),
+            reclaim: None,
+            status: onchain::MintStatus::Expired,
+        };
+        db.store_mintop(op).await.unwrap();
+        let reclaim = || onchain::MintReclaim {
+            outputs: signature_tests::generate_blinds(kid.into(), &[cashu::Amount::from(8u64)])
+                .into_iter()
+                .map(|(blind, _, _)| cashu::BlindedMessage::from(blind))
+                .collect(),
+            signature: secp256k1::schnorr::Signature::from_slice(&[7; 64]).unwrap(),
+            issued: bitcoin::Amount::from_sat(8),
+            credited: bitcoin::Amount::from_sat(108),
+        };
+        let first = reclaim();
+        assert!(db.list_unfinished_mint_reclaims().await.unwrap().is_empty());
+
+        db.start_mint_reclaim(qid, first.clone()).await.unwrap();
+        assert!(db.start_mint_reclaim(qid, reclaim()).await.is_err());
+
+        assert_eq!(db.list_unfinished_mint_reclaims().await.unwrap(), [qid]);
+        let stored = db.load_mintop(qid).await.unwrap().reclaim.unwrap();
+        assert_eq!(stored.outputs, first.outputs);
+        assert_eq!(stored.signature, first.signature);
+        assert_eq!(stored.issued, first.issued);
+        assert_eq!(stored.credited, first.credited);
+
+        db.finish_mint_reclaim(qid).await.unwrap();
+        assert!(db.list_unfinished_mint_reclaims().await.unwrap().is_empty());
+        db.start_mint_reclaim(qid, reclaim()).await.unwrap();
     }
 
     #[tokio::test]
@@ -980,10 +1078,12 @@ mod tests {
             target: bitcoin::Amount::ZERO,
             recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
             expiry: now + time::Duration::hours(1),
+            wallet_key: None,
+            reclaim: None,
             status: onchain::MintStatus::Pending { blinds },
         };
         db.store_mintop(op.clone()).await.unwrap();
-        let pending = db.list_pending_mintops(now).await.unwrap();
+        let pending = db.list_pending_mintops().await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0], op.qid);
     }

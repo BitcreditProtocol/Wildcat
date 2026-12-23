@@ -35,6 +35,7 @@ impl ebill::ClowderClient for ClwdrCl {
         let request = wire_clowder::RegisterEbillRequest {
             bill_id: bid,
             amount,
+            unit: None,
         };
         let response = wire_clowder::RegisterEbillResponse {};
         let _resp = self.nats.register_ebill(request, response).await?;

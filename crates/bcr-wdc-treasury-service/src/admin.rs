@@ -21,7 +21,7 @@ pub async fn request_to_pay_ebill(
     State(ctrl): State<Arc<ebill::Service>>,
     Json(request): Json<wire_treasury::RequestToPayFromEBillRequest>,
 ) -> Result<Json<wire_treasury::RequestToPayFromEBillResponse>> {
-    ctrl.request_to_pay_ebill(request.ebill_id, request.amount.rate(), request.deadline)
+    ctrl.request_to_pay_ebill(request.ebill_id, request.rate, request.deadline)
         .await?;
     let response = wire_treasury::RequestToPayFromEBillResponse {};
     Ok(Json(response))

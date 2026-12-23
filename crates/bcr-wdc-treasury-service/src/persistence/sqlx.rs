@@ -1029,6 +1029,7 @@ impl vault::Repository for DBVault {
 #[serde(tag = "version", content = "data")]
 enum OnChainMintOpBlob {
     V1(OnChainMintOpBlobV1),
+    V2(OnChainMintOpBlobV2),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1038,6 +1039,48 @@ struct OnChainMintOpBlobV1 {
     recipient: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     kid: ecash::Id,
     target: bitcoin::Amount,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct OnChainMintOpBlobV2 {
+    #[serde(flatten)]
+    op: OnChainMintOpBlobV1,
+    wallet_key: secp256k1::PublicKey,
+    reclaim: Option<MintReclaimBlob>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MintReclaimBlob {
+    outputs: Vec<ecash::BlindedMessage>,
+    signature: secp256k1::schnorr::Signature,
+    issued: bitcoin::Amount,
+    credited: bitcoin::Amount,
+}
+impl TryFrom<onchain::MintReclaim> for MintReclaimBlob {
+    type Error = Error;
+    fn try_from(reclaim: onchain::MintReclaim) -> Result<Self> {
+        Ok(Self {
+            outputs: reclaim
+                .outputs
+                .into_iter()
+                .map(ecash::BlindedMessage::try_from)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| Error::DB(anyhow!(e)))?,
+            signature: reclaim.signature,
+            issued: reclaim.issued,
+            credited: reclaim.credited,
+        })
+    }
+}
+impl From<MintReclaimBlob> for onchain::MintReclaim {
+    fn from(blob: MintReclaimBlob) -> Self {
+        Self {
+            outputs: blob.outputs.into_iter().map(Into::into).collect(),
+            signature: blob.signature,
+            issued: blob.issued,
+            credited: blob.credited,
+        }
+    }
 }
 
 fn onchain_mintop_to_row(
@@ -1070,7 +1113,14 @@ fn onchain_mintop_to_row(
         }
         _ => {}
     };
-    let blob = OnChainMintOpBlob::V1(blob_v1);
+    let blob = match op.wallet_key {
+        Some(wallet_key) => OnChainMintOpBlob::V2(OnChainMintOpBlobV2 {
+            op: blob_v1,
+            wallet_key,
+            reclaim: op.reclaim.map(MintReclaimBlob::try_from).transpose()?,
+        }),
+        None => OnChainMintOpBlob::V1(blob_v1),
+    };
     let blob_value = serde_json::to_value(&blob).map_err(|e| Error::DB(anyhow!(e)))?;
     Ok((op.qid, status, op.expiry, blob_value))
 }
@@ -1081,15 +1131,19 @@ fn onchain_mintop_from_row(
     expiry: TStamp,
     blob: OnChainMintOpBlob,
 ) -> Result<onchain::MintOperation> {
-    let (recipient, kid, target, blinds, signatures) = match blob {
-        OnChainMintOpBlob::V1(blob) => (
-            blob.recipient,
-            blob.kid,
-            blob.target,
-            blob.blinds,
-            blob.signatures,
-        ),
+    let (blob, wallet_key, reclaim) = match blob {
+        OnChainMintOpBlob::V1(blob) => (blob, None, None),
+        OnChainMintOpBlob::V2(blob) => {
+            (blob.op, Some(blob.wallet_key), blob.reclaim.map(Into::into))
+        }
     };
+    let OnChainMintOpBlobV1 {
+        blinds,
+        signatures,
+        recipient,
+        kid,
+        target,
+    } = blob;
     let status = match op_status {
         onchain::MintStatusDiscriminants::Pending => {
             let blinds = blinds
@@ -1114,6 +1168,8 @@ fn onchain_mintop_from_row(
         recipient,
         kid: cashu::Id::from(kid),
         target,
+        wallet_key,
+        reclaim,
     };
     Ok(op)
 }
@@ -1241,22 +1297,6 @@ impl DBOnChain {
         Self { pool }
     }
 
-    async fn mintops_mark_expired(&self, now: TStamp) -> Result<()> {
-        sqlx::query!(
-            r#"
-            UPDATE treasury_onchain_mint_ops
-            SET status = $2
-            WHERE status != $2 AND expiry < $1
-            "#,
-            now,
-            onchain::MintStatusDiscriminants::Expired.to_string(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| Error::DB(anyhow!(e)))?;
-        Ok(())
-    }
-
     async fn meltops_mark_expired(&self, now: TStamp) -> Result<()> {
         sqlx::query!(
             r#"
@@ -1358,13 +1398,63 @@ impl onchain::Repository for DBOnChain {
         Ok(op)
     }
 
-    async fn list_pending_mintops(&self, now: TStamp) -> Result<Vec<Uuid>> {
-        self.mintops_mark_expired(now).await?;
+    async fn list_pending_mintops(&self) -> Result<Vec<Uuid>> {
         let results = sqlx::query!(
             r#"
             SELECT qid FROM treasury_onchain_mint_ops WHERE status = $1
             "#,
             onchain::MintStatusDiscriminants::Pending.to_string(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::DB(anyhow!(e)))?;
+        Ok(results.into_iter().map(|r| r.qid).collect())
+    }
+
+    async fn start_mint_reclaim(&self, qid: Uuid, reclaim: onchain::MintReclaim) -> Result<()> {
+        let blob = serde_json::to_value(MintReclaimBlob::try_from(reclaim)?)
+            .map_err(|e| Error::DB(anyhow!(e)))?;
+        let rows_affected = sqlx::query!(
+            r#"
+            UPDATE treasury_onchain_mint_ops
+            SET blob = jsonb_set(blob, '{data,reclaim}', $2::jsonb, true)
+            WHERE qid = $1 AND blob->>'version' = 'V2' AND blob#>>'{data,reclaim}' IS NULL
+            "#,
+            qid,
+            blob,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::DB(anyhow!(e)))?
+        .rows_affected();
+        if rows_affected == 0 {
+            return Err(Error::InvalidInput(format!(
+                "mintop {qid} cannot start a reclaim"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn finish_mint_reclaim(&self, qid: Uuid) -> Result<()> {
+        sqlx::query!(
+            r#"
+            UPDATE treasury_onchain_mint_ops
+            SET blob = jsonb_set(blob, '{data,reclaim}', 'null'::jsonb)
+            WHERE qid = $1 AND blob->>'version' = 'V2'
+            "#,
+            qid,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::DB(anyhow!(e)))?;
+        Ok(())
+    }
+
+    async fn list_unfinished_mint_reclaims(&self) -> Result<Vec<Uuid>> {
+        let results = sqlx::query!(
+            r#"
+            SELECT qid FROM treasury_onchain_mint_ops WHERE blob#>>'{data,reclaim}' IS NOT NULL
+            "#,
         )
         .fetch_all(&self.pool)
         .await
@@ -1389,7 +1479,7 @@ impl onchain::Repository for DBOnChain {
                     UPDATE treasury_onchain_mint_ops
                     SET status = $3,
                         blob = jsonb_set(blob, '{data,signatures}', to_jsonb($2::jsonb), true)
-                    WHERE qid = $1 AND blob->>'version' = 'V1'
+                    WHERE qid = $1 AND blob->>'version' IN ('V1', 'V2')
                     "#,
                     qid,
                     sigs_val,
@@ -1404,7 +1494,7 @@ impl onchain::Repository for DBOnChain {
                 r#"
                     UPDATE treasury_onchain_mint_ops
                     SET status = $2
-                    WHERE qid = $1 AND blob->>'version' = 'V1'
+                    WHERE qid = $1 AND blob->>'version' IN ('V1', 'V2')
                     "#,
                 qid,
                 onchain::MintStatusDiscriminants::Expired.to_string(),
@@ -1761,6 +1851,8 @@ mod tests {
                 recipient: recipient.clone(),
                 kid: proof.keyset_id,
                 target: bitcoin::Amount::from_sat(8),
+                wallet_key: None,
+                reclaim: None,
             };
             let (qid, discriminant, expiry, blob) = onchain_mintop_to_row(op.clone()).unwrap();
             assert_eq!(blob["data"][field], cashu_json);

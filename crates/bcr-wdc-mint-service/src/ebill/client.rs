@@ -35,6 +35,7 @@ impl ebill::ClowderClient for ClwdrCl {
         let request = wire_clowder::RegisterEbillRequest {
             bill_id: bid,
             amount,
+            unit: None,
         };
         let response = wire_clowder::RegisterEbillResponse {};
         let _resp = self.nats.register_ebill(request, response).await?;
@@ -70,7 +71,7 @@ impl ebill::ClowderClient for ClwdrCl {
     ) -> Result<()> {
         use bcr_common::rust_decimal::RoundingStrategy;
         let amount = rated
-            .convert(RoundingStrategy::MidpointNearestEven)
+            .convert(RoundingStrategy::ToPositiveInfinity)
             .map_err(|e| {
                 Error::InvalidInput(bcr_common::client::core::BRError::Generic(e.to_string()))
             })?;
@@ -231,5 +232,10 @@ impl ebill::WildcatClient for WildcatCl {
     async fn is_bill_paid(&self, bill_id: core::BillId) -> Result<bool> {
         let status = self.ebill.get_payment_status(bill_id).await?;
         Ok(status.payment_status.paid)
+    }
+
+    async fn get_bill_amount(&self, bill_id: core::BillId) -> Result<amount::Amount> {
+        let bill = self.ebill.get_bill(&bill_id).await?;
+        Ok(bill.data.amount)
     }
 }

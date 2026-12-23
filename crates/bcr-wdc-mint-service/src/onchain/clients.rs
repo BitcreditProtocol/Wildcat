@@ -133,10 +133,13 @@ impl ClowderClient for ClowderCl {
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
     ) -> Result<bitcoin::Amount> {
+        let expiry = expiry.unix_timestamp().max(0) as u64;
         let response = self
             .rest
-            .verify_mint_payment(qid, kid, self.min_confirmations)
+            .verify_mint_payment(qid, kid, self.min_confirmations, payment_amount, expiry)
             .await?;
         Ok(response.amount)
     }
@@ -154,6 +157,7 @@ impl ClowderClient for ClowderCl {
             quote_id: qid,
             keyset_id: kid,
             amount: output_amount,
+            reclaim: None,
         };
         let response = wire_clowder::MintOnchainResponse { signatures };
         let response = self.nats.mint_onchain(request, response).await?;
@@ -283,6 +287,8 @@ impl ClowderClient for DummyClowderClient {
         &self,
         _qid: Uuid,
         _kid: cashu::Id,
+        _payment_amount: bitcoin::Amount,
+        _expiry: TStamp,
     ) -> Result<bitcoin::Amount> {
         Ok(bitcoin::Amount::ZERO)
     }

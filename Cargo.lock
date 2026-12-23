@@ -90,9 +90,9 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "ammonia"
-version = "4.2.5"
+version = "4.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b34ca49e407c06daac53f0c4debe8ff5df9cc2a4e9369d164a5d86ef8c219319"
+checksum = "46e8e86c5554732f3adf61fa85d9e5acd628c3399fce7211147b32a724532156"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -605,7 +605,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "bcr-common"
 version = "0.14.0"
-source = "git+https://github.com/BitcreditProtocol/bcr-common.git?rev=484b7b139#484b7b1392385b7d2cd2b6949e19e8596c358048"
+source = "git+https://github.com/BitcreditProtocol/bcr-common.git?rev=234a2a328b6abf63d426830511f112030b37d666#234a2a328b6abf63d426830511f112030b37d666"
 dependencies = [
  "async-nats",
  "bip39 3.0.0",
