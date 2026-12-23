@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE treasury_onchain_mint_ops\n                    SET status = $2\n                    WHERE qid = $1 AND blob->>'version' IN ('V1', 'V2')\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "278dd538b8adbb3cbcc7dc178e420b25aedb953035cb0841eae4d454168a3f1b"
+}

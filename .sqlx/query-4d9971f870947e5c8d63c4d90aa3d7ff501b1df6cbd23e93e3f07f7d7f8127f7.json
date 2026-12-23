@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE treasury_onchain_mint_ops\n            SET blob = jsonb_set(blob, '{data,reclaim}', $2::jsonb, true)\n            WHERE qid = $1 AND blob->>'version' = 'V2' AND blob#>>'{data,reclaim}' IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d9971f870947e5c8d63c4d90aa3d7ff501b1df6cbd23e93e3f07f7d7f8127f7"
+}

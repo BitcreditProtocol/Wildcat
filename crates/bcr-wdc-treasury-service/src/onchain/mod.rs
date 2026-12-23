@@ -35,6 +35,7 @@ pub trait WildcatClient: Send + Sync {
         proofs: Vec<cashu::PublicKey>,
     ) -> Result<Vec<cashu::ProofState>>;
     async fn sign(&self, blinds: Vec<cashu::BlindedMessage>) -> Result<Vec<cashu::BlindSignature>>;
+    async fn is_signed(&self, blinds: &[cashu::BlindedMessage]) -> Result<bool>;
     async fn burn(&self, inputs: Vec<cashu::Proof>) -> Result<()>;
     async fn recover(&self, inputs: Vec<cashu::Proof>) -> Result<()>;
     async fn reserve_inputs(&self, inputs: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()>;
@@ -60,11 +61,33 @@ pub trait ClowderClient: Send + Sync {
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Option<bitcoin::Amount>>;
+    async fn verify_onchain_mint_reclaim(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
     ) -> Result<bitcoin::Amount>;
+    async fn mint_deposits(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Vec<wire_mint::OnchainMintDeposit>>;
+    fn min_confirmations(&self) -> u32;
     async fn mint_onchain(
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        signatures: Vec<cashu::BlindSignature>,
+    ) -> Result<Vec<cashu::BlindSignature>>;
+    async fn reclaim_onchain(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        reclaim: wire_clowder::MintOnchainReclaim,
         signatures: Vec<cashu::BlindSignature>,
     ) -> Result<Vec<cashu::BlindSignature>>;
     async fn sign_onchain_mint_response(
@@ -131,7 +154,18 @@ pub struct MintOperation {
     pub recipient: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     pub target: bitcoin::Amount,
     pub expiry: TStamp,
+    pub wallet_key: Option<secp256k1::PublicKey>,
+    pub reclaim: Option<MintReclaim>,
     pub status: MintStatus,
+}
+
+/// A reclaim clowder has yet to debit. Until it does, the quote signs no other outputs.
+#[derive(Debug, Clone)]
+pub struct MintReclaim {
+    pub outputs: Vec<cashu::BlindedMessage>,
+    pub signature: secp256k1::schnorr::Signature,
+    pub issued: bitcoin::Amount,
+    pub credited: bitcoin::Amount,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, strum::EnumDiscriminants)]
@@ -204,8 +238,10 @@ pub trait Repository: Send + Sync {
     async fn store_mintop(&self, op: MintOperation) -> Result<()>;
     async fn load_mintop(&self, qid: Uuid) -> Result<MintOperation>;
     async fn update_mintop_status(&self, qid: Uuid, status: MintStatus) -> Result<()>;
-    // automatic update of status to `Expired` using `now` timestamp
-    async fn list_pending_mintops(&self, now: TStamp) -> Result<Vec<Uuid>>;
+    async fn list_pending_mintops(&self) -> Result<Vec<Uuid>>;
+    async fn start_mint_reclaim(&self, qid: Uuid, reclaim: MintReclaim) -> Result<()>;
+    async fn finish_mint_reclaim(&self, qid: Uuid) -> Result<()>;
+    async fn list_unfinished_mint_reclaims(&self) -> Result<Vec<Uuid>>;
     async fn store_meltop(&self, op: MeltOperation, now: TStamp) -> Result<()>;
     async fn reserve_meltop(
         &self,

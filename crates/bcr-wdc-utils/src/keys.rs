@@ -8,7 +8,8 @@ use bitcoin::{bip32 as btc32, secp256k1 as secp};
 // ----- end imports
 
 pub fn default_denominations() -> Vec<u64> {
-    const MAX_ORDER: u8 = 32;
+    // 50 denominations, 2^0 to 2^49 sat, cover half the bitcoin supply in one onchain mint quote
+    const MAX_ORDER: u8 = 49;
     (0..=MAX_ORDER).map(|i| 2u64.pow(i as u32)).collect()
 }
 

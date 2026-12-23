@@ -705,7 +705,7 @@ pub async fn post_ebill_reqtopay(
 ) -> Result<Json<wire_treasury::RequestToPayFromEBillResponse>> {
     let response = ctrl
         .treasury_cl
-        .request_to_pay_ebill(req.ebill_id, req.amount, req.deadline)
+        .request_to_pay_ebill(req.ebill_id, req.rate, req.deadline)
         .await?;
     Ok(Json(response))
 }

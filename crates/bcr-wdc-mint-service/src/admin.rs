@@ -69,7 +69,7 @@ pub async fn request_to_pay_ebill(
         core: core_srvc,
         ebill: ebill_cl,
     };
-    ctrl.request_to_pay_ebill(&wdc_cl, request.ebill_id, request.amount, request.deadline)
+    ctrl.request_to_pay_ebill(&wdc_cl, request.ebill_id, request.rate, request.deadline)
         .await?;
     let response = wire_treasury::RequestToPayFromEBillResponse {};
     Ok(Json(response))

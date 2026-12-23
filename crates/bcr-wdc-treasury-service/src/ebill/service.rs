@@ -250,10 +250,15 @@ impl Service {
     pub async fn request_to_pay_ebill(
         &self,
         bid: BillId,
-        rate: amount::ExchangeRate,
+        rate: bcr_common::rust_decimal::Decimal,
         deadline: TStamp,
     ) -> Result<()> {
         let bill_amount = self.wildcatcl.get_bill_amount(bid.clone()).await?;
+        let rate = amount::ExchangeRate {
+            rate,
+            base: bill_amount.unit,
+            quote: ecash::CurrencyUnit::default(),
+        };
         let rated = match bill_amount.to_rate(rate) {
             Ok(rated) => rated,
             Err(e) => {
@@ -262,7 +267,7 @@ impl Service {
             }
         };
         let sats = rated
-            .convert(bcr_common::rust_decimal::RoundingStrategy::MidpointNearestEven)
+            .convert(bcr_common::rust_decimal::RoundingStrategy::ToPositiveInfinity)
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
         // TODO: replace with associated function in bcr-common
         if sats.unit.to_string().as_str() != "sat" {
@@ -997,5 +1002,59 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn request_to_pay_quotes_sat_per_natural_unit_of_the_bill_and_rounds_up() {
+        let bid = core_tests::random_bill_id();
+        let usd = ecash::CurrencyUnit::new("usd").unwrap();
+        let mut wildcatcl = MockWildcatClient::new();
+        let mut clowdercl = MockClowderClient::new();
+        wildcatcl.expect_get_bill_amount().returning(move |_| {
+            Ok(amount::Amount {
+                amount: 100,
+                unit: usd,
+            })
+        });
+        wildcatcl
+            .expect_prepare_request_to_pay()
+            .returning(|_| Ok((1, bitcoin::hashes::Hash::all_zeros())));
+        let address = bitcoin::Address::p2tr_tweaked(
+            bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
+                bcr_common::core::generate_random_keypair()
+                    .x_only_public_key()
+                    .0,
+            ),
+            bitcoin::Network::Testnet,
+        );
+        clowdercl
+            .expect_request_onchain_ebill_address()
+            .returning(move |_, _, _| Ok(address.clone()));
+        wildcatcl
+            .expect_request_to_pay()
+            .times(1)
+            .withf(move |_, _, rate, _| {
+                rate.base == usd && rate.quote == ecash::CurrencyUnit::default()
+            })
+            .returning(|_, _, _, _| Ok(bcr_common::core::generate_random_keypair().secret_key()));
+        clowdercl
+            .expect_request_to_pay_ebill()
+            .times(1)
+            .withf(|_, _, _, _, amount| amount.to_sat() == 1006)
+            .returning(|_, _, _, _, _| Ok(()));
+        let service = Service {
+            wildcatcl: Box::new(wildcatcl),
+            clowdercl: Box::new(clowdercl),
+            repo: Box::new(MockRepository::new()),
+            multiplier: 1,
+        };
+        service
+            .request_to_pay_ebill(
+                bid,
+                bcr_common::rust_decimal::Decimal::new(10051, 1),
+                time::OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
     }
 }

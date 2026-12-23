@@ -1,11 +1,14 @@
 // ----- standard library imports
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 // ----- extra library imports
 use async_trait::async_trait;
 use bcr_common::{
     cashu,
     client::clowder::ClowderNatsClient,
-    client::{admin::clowder::Client as ClowderRestClient, core::Client as CoreClient},
+    client::{
+        admin::clowder::Client as ClowderRestClient,
+        core::{web_ep, Client as CoreClient, Error as CoreError},
+    },
     core::{maturity::active_keyset, signature},
     ecash,
     wire::{
@@ -27,6 +30,47 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct WildcatCl {
     pub core_cl: Arc<CoreClient>,
+    pub core_url: reqwest::Url,
+}
+
+impl WildcatCl {
+    /// Signatures core already made for `blinds`, `None` where it has yet to sign.
+    async fn held_signatures(
+        &self,
+        blinds: &[cashu::BlindedMessage],
+    ) -> Result<Vec<Option<cashu::BlindSignature>>> {
+        let url = self
+            .core_url
+            .join(web_ep::RESTORE_V1)
+            .expect("restore relative path");
+        let request = cashu::RestoreRequest {
+            outputs: blinds.to_vec(),
+        };
+        let response: cashu::RestoreResponse = reqwest::Client::new()
+            .post(url)
+            .json(&request)
+            .send()
+            .await
+            .and_then(|response| response.error_for_status())
+            .map_err(CoreError::from)?
+            .json()
+            .await
+            .map_err(CoreError::from)?;
+        let held: HashMap<_, _> = response
+            .outputs
+            .iter()
+            .map(|blind| blind.blinded_secret)
+            .zip(response.signatures)
+            .collect();
+        Ok(blinds
+            .iter()
+            .map(|blind| {
+                held.get(&blind.blinded_secret)
+                    .filter(|s| s.amount == blind.amount && s.keyset_id == blind.keyset_id)
+                    .cloned()
+            })
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -35,12 +79,23 @@ impl WildcatClient for WildcatCl {
         &self,
         c_blinds: Vec<cashu::BlindedMessage>,
     ) -> Result<Vec<cashu::BlindSignature>> {
-        let blinds = c_blinds
+        let held = self.held_signatures(&c_blinds).await?;
+        let missing = c_blinds
             .into_iter()
-            .map(ecash::BlindedMessage::try_from)
+            .zip(&held)
+            .filter(|(_, signature)| signature.is_none())
+            .map(|(blind, _)| ecash::BlindedMessage::try_from(blind))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let signatures = self.core_cl.sign(&blinds).await?;
-        Ok(signatures.into_iter().map(From::from).collect())
+        let mut signed = self.core_cl.sign(&missing).await?.into_iter();
+        Ok(held
+            .into_iter()
+            .filter_map(|signature| signature.or_else(|| signed.next().map(From::from)))
+            .collect())
+    }
+
+    async fn is_signed(&self, blinds: &[cashu::BlindedMessage]) -> Result<bool> {
+        let held = self.held_signatures(blinds).await?;
+        Ok(held.iter().any(Option::is_some))
     }
 
     async fn burn(&self, c_inputs: Vec<cashu::Proof>) -> Result<()> {
@@ -161,12 +216,46 @@ impl ClowderClient for ClowderCl {
         &self,
         qid: Uuid,
         kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Option<bitcoin::Amount>> {
+        let expiry = expiry.unix_timestamp().max(0) as u64;
+        let response = self
+            .rest
+            .verify_mint_payment(qid, kid, self.min_confirmations, payment_amount, expiry)
+            .await?;
+        Ok(response.settled.then_some(response.amount))
+    }
+
+    async fn verify_onchain_mint_reclaim(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
     ) -> Result<bitcoin::Amount> {
         let response = self
             .rest
-            .verify_mint_payment(qid, kid, self.min_confirmations)
+            .verify_mint_reclaim(qid, kid, self.min_confirmations)
             .await?;
-        Ok(response.amount)
+        Ok(response.uncredited)
+    }
+
+    async fn mint_deposits(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        payment_amount: bitcoin::Amount,
+        expiry: TStamp,
+    ) -> Result<Vec<wire_mint::OnchainMintDeposit>> {
+        let expiry = expiry.unix_timestamp().max(0) as u64;
+        let response = self
+            .rest
+            .mint_deposits(qid, kid, self.min_confirmations, payment_amount, expiry)
+            .await?;
+        Ok(response.deposits)
+    }
+
+    fn min_confirmations(&self) -> u32 {
+        self.min_confirmations
     }
 
     async fn mint_onchain(
@@ -182,6 +271,28 @@ impl ClowderClient for ClowderCl {
             quote_id: qid,
             keyset_id: kid,
             amount: output_amount,
+            reclaim: None,
+        };
+        let response = wire_clowder::MintOnchainResponse { signatures };
+        let response = self.nats.mint_onchain(request, response).await?;
+        Ok(response.signatures)
+    }
+
+    async fn reclaim_onchain(
+        &self,
+        qid: Uuid,
+        kid: cashu::Id,
+        reclaim: wire_clowder::MintOnchainReclaim,
+        signatures: Vec<cashu::BlindSignature>,
+    ) -> Result<Vec<cashu::BlindSignature>> {
+        let output_amount = signatures
+            .iter()
+            .fold(0u64, |acc, sig| acc + sig.amount.to_u64());
+        let request = wire_clowder::MintOnchainRequest {
+            quote_id: qid,
+            keyset_id: kid,
+            amount: output_amount,
+            reclaim: Some(Box::new(reclaim)),
         };
         let response = wire_clowder::MintOnchainResponse { signatures };
         let response = self.nats.mint_onchain(request, response).await?;
@@ -294,5 +405,64 @@ impl VaultService for VaultSrvc {
     async fn store_proofs(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
         self.vault.store_proofs(proofs).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::State, routing::post, Json, Router};
+    use bcr_common::{client::core::admin_ep, core_tests};
+    use bcr_wdc_utils::signatures::test_utils as signatures_test;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn sign_returns_the_signatures_core_already_holds_and_signs_only_the_rest() {
+        let (_, keyset) = core_tests::generate_random_ecash_keyset();
+        let amounts = [8u64, 16].map(cashu::Amount::from);
+        let blinds: Vec<_> = signatures_test::generate_blinds(keyset.id.into(), &amounts)
+            .into_iter()
+            .map(|(blind, _, _)| cashu::BlindedMessage::from(blind))
+            .collect();
+        let signatures: Vec<cashu::BlindSignature> = blinds
+            .iter()
+            .map(|blind| signature::sign_ecash(&keyset, blind).unwrap())
+            .collect();
+        let held = cashu::RestoreResponse {
+            outputs: vec![blinds[1].clone()],
+            signatures: vec![signatures[1].clone()],
+        };
+        let requested = Arc::new(Mutex::new(Vec::<cashu::BlindedMessage>::new()));
+        let signed = signatures[0].clone();
+        let core = Router::new()
+            .route(
+                web_ep::RESTORE_V1,
+                post(|| async move { Json(held.clone()) }),
+            )
+            .route(
+                admin_ep::SIGN,
+                post(
+                    |State(requested): State<Arc<Mutex<Vec<_>>>>,
+                     Json(blinds): Json<Vec<cashu::BlindedMessage>>| async move {
+                        *requested.lock().unwrap() = blinds;
+                        Json(vec![signed.clone()])
+                    },
+                ),
+            )
+            .with_state(requested.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let core_url: reqwest::Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move { axum::serve(listener, core).await.unwrap() });
+        let client = WildcatCl {
+            core_cl: Arc::new(CoreClient::new(core_url.clone())),
+            core_url,
+        };
+
+        let returned = client.sign(blinds.clone()).await.unwrap();
+
+        assert_eq!(returned, signatures);
+        assert_eq!(*requested.lock().unwrap(), blinds[..1]);
     }
 }

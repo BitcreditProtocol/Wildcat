@@ -588,6 +588,7 @@ mod tests {
                 .map(cashu::BlindedMessage::from)
                 .collect();
         let request = wire_mint::OnchainMintQuoteRequest {
+            amount: None,
             blinded_messages: blinds,
             wallet_key: core::generate_random_keypair().public_key(),
         };
@@ -620,6 +621,7 @@ mod tests {
                 .map(cashu::BlindedMessage::from)
                 .collect();
         let request = wire_mint::OnchainMintQuoteRequest {
+            amount: None,
             blinded_messages: blinds,
             wallet_key: core::generate_random_keypair().public_key(),
         };
@@ -1056,6 +1058,7 @@ mod tests {
         blinded_messages.extend(blinds1);
         blinded_messages.extend(blinds2);
         let request = wire_mint::OnchainMintQuoteRequest {
+            amount: None,
             blinded_messages,
             wallet_key: core::generate_random_keypair().public_key(),
         };

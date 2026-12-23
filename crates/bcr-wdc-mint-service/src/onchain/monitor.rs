@@ -30,7 +30,7 @@ impl MintOpMonitor {
             };
             let received = self
                 .clowder
-                .verify_onchain_mint_payment(op.qid, op.kid)
+                .verify_onchain_mint_payment(op.qid, op.kid, op.target, op.expiry)
                 .await?;
             if received >= op.target {
                 tracing::info!("mintop {pending} {received} >= {}", op.target);
