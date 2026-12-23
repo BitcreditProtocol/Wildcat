@@ -1147,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_to_pay_quotes_sat_per_natural_unit_of_the_bill_and_rounds_up() {
+    async fn request_to_pay_quotes_sat_per_natural_unit_of_the_bill() {
         let bid = core_tests::random_bill_id();
         let usd = ecash::CurrencyUnit::new("usd").unwrap();
         let mut wildcatcl = MockWildcatClient::new();
@@ -1179,10 +1179,11 @@ mod tests {
                 rate.base == usd && rate.quote == ecash::CurrencyUnit::default()
             })
             .returning(|_, _, _, _| Ok(bcr_common::core::generate_random_keypair().secret_key()));
+        // $1.00 at 1005.1 usd per btc is 99492.587... sats
         clowdercl
             .expect_request_to_pay_ebill()
             .times(1)
-            .withf(|_, _, _, _, amount| amount.to_sat() == 1006)
+            .withf(|_, _, _, _, amount| *amount == bitcoin::Amount::from_sat(99_493))
             .returning(|_, _, _, _, _| Ok(()));
         let service = Service {
             wildcatcl: Box::new(wildcatcl),
