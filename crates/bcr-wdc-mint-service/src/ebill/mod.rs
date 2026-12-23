@@ -66,13 +66,19 @@ pub trait WildcatClient: Send + Sync {
         payment_address: bitcoin::Address,
     ) -> Result<secp256k1::SecretKey>;
     async fn is_bill_paid(&self, bid: BillId) -> Result<bool>;
+    /// the bill sum, in the currency the bill is denominated in
     async fn get_bill_amount(&self, bid: BillId) -> Result<amount::Amount>;
 }
 
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ClowderClient: Send + Sync {
-    async fn register_ebill(&self, bid: BillId, amount: u64) -> Result<()>;
+    async fn register_ebill(
+        &self,
+        bid: BillId,
+        amount: u64,
+        unit: ecash::CurrencyUnit,
+    ) -> Result<()>;
 
     async fn minting_ebill(
         &self,
@@ -89,7 +95,7 @@ pub trait ClowderClient: Send + Sync {
         payment_address: bitcoin::Address,
         block_id: u64,
         previous_block_hash: bitcoin::hashes::sha256::Hash,
-        amount: amount::RatedAmount,
+        amount: bitcoin::Amount,
     ) -> Result<()>;
 
     async fn request_onchain_ebill_address(
