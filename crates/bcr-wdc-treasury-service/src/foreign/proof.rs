@@ -1,5 +1,5 @@
 // ----- standard library imports
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 // ----- extra library imports
 use bcr_common::{
     cashu,
@@ -118,6 +118,13 @@ pub async fn generate_online_exchange_htlc_proofs(
         max_fee_rate = std::cmp::max(max_fee_rate, fee_rate);
         *totals.entry(p.keyset_id).or_insert(cashu::Amount::ZERO) += p.amount;
     }
+    // the swap fee is netted across keysets, which only works within one unit
+    let units: HashSet<_> = foreign_kinfos.values().map(|k| k.unit).collect();
+    if units.len() > 1 {
+        return Err(Error::InvalidInput(String::from(
+            "inputs mix currency units",
+        )));
+    }
     let mut fee = estimate_foreign_swap_fee(inputs.len(), max_fee_rate);
     // update the total map discounting fees from older to newer keyset
     let mut foreign_kids = totals.keys().cloned().collect::<Vec<_>>();
@@ -154,7 +161,9 @@ pub async fn generate_online_exchange_htlc_proofs(
         let foreign_date = TStamp::from_unix_timestamp(foreign_expiry as i64)
             .map_err(|_| Error::InvalidInput(String::from("foreign expiry date parse")))?
             .date();
-        let keyset = keycl.get_keyset_with_expiration(foreign_date).await?;
+        let keyset = keycl
+            .get_keyset_with_expiration(foreign_date, foreign_kinfo.unit)
+            .await?;
         let group =
             generate_htlc_proofs(amount, locktime, hash, pk, refund, &keyset, keycl).await?;
         proofs.extend(group);
@@ -167,7 +176,6 @@ mod tests {
     use super::*;
     use bcr_common::{core, core_tests};
     use bitcoin::hashes::Hash;
-    use std::collections::HashSet;
 
     #[test]
     fn generate_htlc_premints_have_unique_y_and_correct_hash() {
@@ -209,6 +217,47 @@ mod tests {
             let (extracted_hash, _) = htlc_lock(&proof).unwrap();
             assert_eq!(extracted_hash, hash);
         }
+    }
+
+    #[tokio::test]
+    async fn online_exchange_refuses_inputs_of_mixed_units() {
+        let (sat_info, sat_keyset) = core_tests::generate_random_ecash_keyset();
+        let (usd_info, usd_keyset) = core_tests::generate_random_ecash_keyset();
+        let sat_info = ecash::KeySetInfo::from(sat_info);
+        let mut usd_info = ecash::KeySetInfo::from(usd_info);
+        usd_info.unit = ecash::CurrencyUnit::usd();
+        let amounts = [cashu::Amount::from(8)];
+        let inputs = [
+            core_tests::generate_random_ecash_proofs(&sat_keyset, &amounts),
+            core_tests::generate_random_ecash_proofs(&usd_keyset, &amounts),
+        ]
+        .concat();
+        let mut clowder = crate::foreign::MockClowderClient::new();
+        clowder.expect_get_keyset_info().returning(move |_, kid| {
+            let info = if *kid == cashu::Id::from(sat_info.id) {
+                &sat_info
+            } else {
+                &usd_info
+            };
+            Ok(info.clone())
+        });
+        let pk = core::generate_random_keypair().public_key();
+
+        // no expectations: asking for a keyset or a signature panics
+        let keys = crate::foreign::MockKeysClient::new();
+        let res = generate_online_exchange_htlc_proofs(
+            &inputs,
+            cashu::util::unix_time() + 3600,
+            Sha256Hash::hash(b"test_preimage"),
+            pk.into(),
+            pk.into(),
+            pk,
+            &clowder,
+            &keys,
+        )
+        .await;
+
+        assert!(matches!(res, Err(Error::InvalidInput(_))));
     }
 
     #[test]
