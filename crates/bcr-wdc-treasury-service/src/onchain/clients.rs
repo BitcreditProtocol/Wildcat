@@ -325,6 +325,7 @@ impl ClowderClient for ClowderCl {
             inputs: msg.inputs.clone(),
             address: msg.address.clone(),
             admin_fees: msg.melt_fee.to_sat(),
+            credit_fee: msg.credit_fee.to_sat(),
             network_fees: msg.network_fee,
             expiry: msg.expiry,
             wallet_key: msg.wallet_key,
@@ -352,6 +353,8 @@ impl ClowderClient for ClowderCl {
             commitment: req.commitment,
             fees: req.fees,
             network_fee: Some(req.network_fee),
+            credit_stored: req.credit_stored,
+            exchange_proofs: req.exchange_proofs,
         };
         let response = self.nats.melt_onchain(request).await?;
         Ok(response.txid)
@@ -405,6 +408,21 @@ impl VaultService for VaultSrvc {
     async fn store_proofs(&self, proofs: Vec<cashu::Proof>) -> Result<()> {
         self.vault.store_proofs(proofs).await?;
         Ok(())
+    }
+
+    async fn remove_proofs(&self, proofs: &[cashu::Proof]) -> Result<()> {
+        self.vault.remove_proofs(proofs).await?;
+        Ok(())
+    }
+
+    async fn reserve_debit(
+        &self,
+        amount: cashu::Amount,
+        now: TStamp,
+        deadline: TStamp,
+    ) -> Result<Vec<cashu::Proof>> {
+        let proofs = self.vault.reserve_debit(amount, now, deadline).await?;
+        Ok(proofs)
     }
 }
 

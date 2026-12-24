@@ -93,6 +93,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         melt_quote_expiry_seconds,
         min_confirmations,
         melt_fee_ppk,
+        credit_exchange_fee_ppk,
         min_mint_threshold,
         mint_reclaim_fee,
         min_feerate_sat_per_vb,
@@ -139,6 +140,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         min_mint_threshold,
         mint_reclaim_fee,
         melt_fee_ppk,
+        credit_exchange_fee_ppk,
         min_feerate_sat_per_vb,
         alpha_id: my_pk,
         melts_in_flight: Default::default(),
@@ -327,6 +329,9 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         routine::RoutineHandle::new(
             onchain::MintOpMonitor {
                 srvc: app_ctrl.onchain.clone(),
+                vault: Arc::new(onchain::VaultSrvc {
+                    vault: app_ctrl.vault.clone(),
+                }),
             },
             monitor_interval,
         ),
@@ -439,6 +444,12 @@ where
         .route(
             cl_treasury::admin_ep::FEES_TOKEN,
             get(admin::generate_fees_token),
+        )
+        .route(cl_treasury::admin_ep::ADD_RESERVE, post(admin::add_reserve))
+        .route(cl_treasury::admin_ep::GET_RESERVE, get(admin::get_reserve))
+        .route(
+            cl_treasury::admin_ep::TREASURY_BALANCE,
+            get(admin::treasury_balance),
         )
         .route(
             cl_treasury::admin_ep::DENIED_MELTOPS,

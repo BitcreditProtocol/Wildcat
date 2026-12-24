@@ -125,6 +125,13 @@ pub trait ClowderClient: Send + Sync {
 #[async_trait]
 pub trait VaultService: Send + Sync {
     async fn store_proofs(&self, proofs: Vec<cashu::Proof>) -> Result<()>;
+    async fn remove_proofs(&self, proofs: &[cashu::Proof]) -> Result<()>;
+    async fn reserve_debit(
+        &self,
+        amount: cashu::Amount,
+        now: TStamp,
+        deadline: TStamp,
+    ) -> Result<Vec<cashu::Proof>>;
 }
 
 #[derive(Debug, Clone, strum::EnumDiscriminants, serde::Serialize, serde::Deserialize)]
@@ -156,7 +163,40 @@ pub struct MintOperation {
     pub expiry: TStamp,
     pub wallet_key: Option<secp256k1::PublicKey>,
     pub reclaim: Option<MintReclaim>,
+    pub reserve: Option<ReserveMint>,
     pub status: MintStatus,
+}
+
+fn deserialize_premints<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<cashu::PreMint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        blinded_message: cashu::BlindedMessage,
+        secret: cashu::secret::Secret,
+        r: cashu::SecretKey,
+        amount: cashu::Amount,
+    }
+    let entries: Vec<Entry> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| cashu::PreMint {
+            blinded_message: entry.blinded_message,
+            secret: entry.secret,
+            r: entry.r,
+            amount: entry.amount,
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReserveMint {
+    pub reserve_id: Uuid,
+    #[serde(deserialize_with = "deserialize_premints")]
+    pub premints: Vec<cashu::PreMint>,
 }
 
 /// A reclaim clowder has yet to debit. Until it does, the quote signs no other outputs.
@@ -194,6 +234,24 @@ pub struct MeltOnchainOrder {
     pub inputs: Vec<cashu::Proof>,
     pub fees: Vec<cashu::BlindSignature>,
     pub commitment: secp256k1::schnorr::Signature,
+    pub credit_stored: Vec<cashu::BlindSignature>,
+    pub exchange_proofs: Vec<cashu::Proof>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CreditExchange {
+    #[serde(deserialize_with = "deserialize_premints")]
+    pub premints: Vec<cashu::PreMint>,
+    pub proofs: Vec<cashu::Proof>,
+}
+
+impl CreditExchange {
+    pub fn blinds(&self) -> Vec<cashu::BlindedMessage> {
+        self.premints
+            .iter()
+            .map(|premint| premint.blinded_message.clone())
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -203,12 +261,14 @@ pub struct MeltOperation {
     pub target: bitcoin::Amount,
     pub available: u64,
     pub fees: u64,
+    pub credit_fee: u64,
     // network fees = available - target - fees
     pub expiry: TStamp,
     pub wallet_key: cashu::PublicKey,
     pub input_ys: Vec<cashu::PublicKey>,
     pub fp_digest: [u8; 32],
     pub commitment: Option<secp256k1::schnorr::Signature>,
+    pub exchange: Option<CreditExchange>,
     pub status: MeltStatus,
 }
 
@@ -237,6 +297,7 @@ pub struct DeniedMeltOperation {
 pub trait Repository: Send + Sync {
     async fn store_mintop(&self, op: MintOperation) -> Result<()>;
     async fn load_mintop(&self, qid: Uuid) -> Result<MintOperation>;
+    async fn load_reserve_mintop(&self, reserve_id: Uuid) -> Result<Option<MintOperation>>;
     async fn update_mintop_status(&self, qid: Uuid, status: MintStatus) -> Result<()>;
     async fn list_pending_mintops(&self) -> Result<Vec<Uuid>>;
     async fn start_mint_reclaim(&self, qid: Uuid, reclaim: MintReclaim) -> Result<()>;
@@ -253,6 +314,7 @@ pub trait Repository: Send + Sync {
         &self,
         qid: Uuid,
         commitment: secp256k1::schnorr::Signature,
+        exchange: Option<CreditExchange>,
     ) -> Result<()>;
     async fn load_meltop(&self, qid: Uuid) -> Result<MeltOperation>;
     async fn update_meltop_status(&self, qid: Uuid, status: MeltStatus) -> Result<()>;

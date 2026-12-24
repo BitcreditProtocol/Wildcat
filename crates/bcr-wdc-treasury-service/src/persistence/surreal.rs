@@ -222,6 +222,8 @@ struct OnChainMintOperationDBEntry {
     wallet_key: Option<String>,
     #[serde(default)]
     reclaim: Option<MintReclaimDBEntry>,
+    #[serde(default)]
+    reserve: Option<onchain::ReserveMint>,
     status: MintStatusDBEntry,
 }
 impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
@@ -234,6 +236,7 @@ impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
             expiry: op.expiry,
             wallet_key: op.wallet_key.map(|key| key.to_string()),
             reclaim: op.reclaim.map(Into::into),
+            reserve: op.reserve,
             status: op.status.into(),
         }
     }
@@ -250,6 +253,7 @@ impl From<OnChainMintOperationDBEntry> for onchain::MintOperation {
                 .wallet_key
                 .map(|key| secp256k1::PublicKey::from_str(&key).expect("wallet_key <--> String")),
             reclaim: op.reclaim.map(Into::into),
+            reserve: op.reserve,
             status: op.status.into(),
         }
     }
@@ -320,9 +324,13 @@ struct OnChainMeltOpDbEntry {
     available: u64,
     target: bitcoin::Amount,
     fees: u64,
+    #[serde(default)]
+    credit_fee: u64,
     #[serde(with = "time::serde::rfc3339")]
     expiry: TStamp,
     commitment: Option<String>,
+    #[serde(default)]
+    exchange: Option<onchain::CreditExchange>,
     input_ys: Vec<String>,
     fp_digest: [u8; 32],
     status: MeltStatusDBEntry,
@@ -336,6 +344,8 @@ impl From<OnChainMeltOpDbEntry> for onchain::MeltOperation {
             available: entry.available,
             target: entry.target,
             fees: entry.fees,
+            credit_fee: entry.credit_fee,
+            exchange: entry.exchange,
             expiry: entry.expiry,
             status: entry.status.into(),
             commitment: entry.commitment.map(|c| {
@@ -360,6 +370,8 @@ fn convert_to_onchainmeltop(op: onchain::MeltOperation, table: &str) -> OnChainM
         available: op.available,
         target: op.target,
         fees: op.fees,
+        credit_fee: op.credit_fee,
+        exchange: op.exchange,
         expiry: op.expiry,
         commitment: op.commitment.map(|c| c.to_string()),
         input_ys: op.input_ys.into_iter().map(|y| y.to_string()).collect(),
@@ -487,6 +499,22 @@ impl onchain::Repository for DBOnChain {
         result
             .map(Into::into)
             .ok_or_else(|| Error::ResourceNotFound(qid.to_string()))
+    }
+
+    async fn load_reserve_mintop(
+        &self,
+        reserve_id: Uuid,
+    ) -> Result<Option<onchain::MintOperation>> {
+        let entry: Option<OnChainMintOperationDBEntry> = self
+            .db
+            .query("SELECT * FROM type::table($table) WHERE reserve.reserve_id = $reserve_id")
+            .bind(("table", Self::MINTS_TABLE))
+            .bind(("reserve_id", reserve_id))
+            .await
+            .map_err(|e| Error::DB(anyhow!(e)))?
+            .take(0)
+            .map_err(|e| Error::DB(anyhow!(e)))?;
+        Ok(entry.map(Into::into))
     }
 
     async fn list_pending_mintops(&self) -> Result<Vec<Uuid>> {
@@ -679,14 +707,16 @@ impl onchain::Repository for DBOnChain {
         &self,
         qid: Uuid,
         commitment: secp256k1::schnorr::Signature,
+        exchange: Option<onchain::CreditExchange>,
     ) -> Result<()> {
         ensure_writable(&self.db, Self::MIGRATION_KEY).await?;
         let rid = RecordId::from_table_key(Self::MELTS_TABLE, qid);
         let entry: Option<OnChainMeltOpDbEntry> = self
             .db
-            .query("UPDATE $rid SET commitment = $commitment WHERE status.status = $status")
+            .query("UPDATE $rid SET commitment = $commitment, exchange = $exchange WHERE status.status = $status")
             .bind(("rid", rid))
             .bind(("commitment", commitment.to_string()))
+            .bind(("exchange", exchange))
             .bind(("status", onchain::MeltStatusDiscriminants::Pending))
             .await
             .map_err(|e| Error::DB(anyhow!(e)))?

@@ -247,6 +247,7 @@ impl Service {
             amount: target,
             network_fee,
             melt_fee: admin_fees,
+            credit_fee: bitcoin::Amount::ZERO,
             expiry: expiry.unix_timestamp().max(0) as u64,
             wallet_key,
         };
