@@ -3,14 +3,18 @@ use std::collections::{HashMap, HashSet};
 // ----- extra library imports
 use bcr_common::{
     cashu::{self, ProofsMethods},
-    core::{signature::unblind_ecash_signature, swap::wallet as swap_wallet, NodeId},
+    client::admin::treasury::SUError,
+    core::{
+        maturity::is_matured, mint::issued, signature::unblind_ecash_signature,
+        swap::wallet as swap_wallet, NodeId,
+    },
     ecash,
 };
 use bcr_wdc_utils::keys as keys_utils;
 // ----- local imports
 use crate::{
-    error::Result,
-    vault::{Repository, WildcatClient},
+    error::{Error, Result},
+    vault::{Balance, Repository, WildcatClient},
     TStamp,
 };
 
@@ -102,20 +106,8 @@ impl Service {
             let rest = swappable.split_off(MERGE_THRESHOLD);
             let chunk = std::mem::replace(&mut swappable, rest);
             let plan = swap_wallet::prepare_swap(&chunk, &kinfos)?;
-            let mut outputs = Vec::with_capacity(plan.len());
-            let mut secrets = Vec::with_capacity(plan.len());
-            for (kid, amount) in plan {
-                let keyset = keysets.get(&kid).expect("plan keysets come from inputs");
-                let premint = cashu::PreMintSecrets::random(
-                    kid,
-                    amount,
-                    &cashu::amount::SplitTarget::None,
-                    &keys_utils::to_fee_and_amounts(keyset),
-                )?;
-                outputs.extend(premint.blinded_messages());
-                secrets.extend(premint.secrets);
-            }
-            if outputs.len() >= chunk.len() {
+            let secrets = premint(plan, &keysets)?;
+            if secrets.len() >= chunk.len() {
                 // the smallest proofs cannot be reduced, the bigger ones even less so
                 swappable.extend(chunk);
                 break;
@@ -123,27 +115,144 @@ impl Service {
             tracing::info!(
                 "vault merging {} proofs into {}",
                 chunk.len(),
-                outputs.len()
+                secrets.len()
             );
-            let chunk_ys = chunk.ys()?;
-            let signatures = self.wdc_cl.swap(chunk, outputs, now).await?;
-            let mut merged = Vec::with_capacity(signatures.len());
-            for (signature, premint) in signatures.into_iter().zip(secrets) {
-                let amount = signature.amount;
-                let keyset = keysets
-                    .get(&signature.keyset_id)
-                    .expect("output keysets come from inputs");
-                match unblind_ecash_signature(keyset, premint, signature) {
-                    Ok(proof) => merged.push(proof),
-                    Err(e) => tracing::error!("vault merge unblind failed, lost {amount}: {e}"),
-                }
-            }
-            self.repo.store_proofs(merged.clone()).await?;
-            self.repo.delete_proofs(&chunk_ys).await?;
+            let merged = self.swap(chunk, secrets, &keysets, now).await?;
             swappable.extend(merged);
         }
         swappable.extend(kept);
         Ok(swappable)
+    }
+
+    async fn swap(
+        &self,
+        inputs: Vec<cashu::Proof>,
+        secrets: Vec<cashu::PreMint>,
+        keysets: &HashMap<cashu::Id, ecash::KeySet>,
+        now: TStamp,
+    ) -> Result<Vec<cashu::Proof>> {
+        let input_ys = inputs.ys()?;
+        let outputs = secrets.iter().map(|s| s.blinded_message.clone()).collect();
+        let signatures = self.wdc_cl.swap(inputs, outputs, now).await?;
+        let mut swapped = Vec::with_capacity(signatures.len());
+        for (signature, premint) in signatures.into_iter().zip(secrets) {
+            let amount = signature.amount;
+            let keyset = keysets
+                .get(&signature.keyset_id)
+                .expect("output keysets come from inputs");
+            match unblind_ecash_signature(keyset, premint, signature) {
+                Ok(proof) => swapped.push(proof),
+                Err(e) => tracing::error!("vault swap unblind failed, lost {amount}: {e}"),
+            }
+        }
+        self.repo.store_proofs(swapped.clone()).await?;
+        self.repo.delete_proofs(&input_ys).await?;
+        Ok(swapped)
+    }
+
+    pub async fn balance(&self, now: TStamp) -> Result<Balance> {
+        let (unspent_ys, reserved_ys) = self.clean_local().await?;
+        let unspent = self.repo.load_proofs(unspent_ys).await?;
+        let reserved = self.repo.load_proofs(reserved_ys).await?;
+        let kids: HashSet<_> = unspent
+            .iter()
+            .chain(&reserved)
+            .map(|p| p.keyset_id)
+            .collect();
+        let now = now.unix_timestamp().max(0) as u64;
+        let mut debit_kids = HashSet::new();
+        for kid in kids {
+            if is_matured(self.wdc_cl.keyset_info(kid).await?.final_expiry, now) {
+                debit_kids.insert(kid);
+            }
+        }
+        let mut balance = Balance::default();
+        for proof in &unspent {
+            if debit_kids.contains(&proof.keyset_id) {
+                balance.debit += proof.amount;
+            } else {
+                balance.credit += proof.amount;
+            }
+        }
+        for proof in &reserved {
+            if debit_kids.contains(&proof.keyset_id) {
+                balance.debit_reserved += proof.amount;
+            } else {
+                balance.credit += proof.amount;
+            }
+        }
+        Ok(balance)
+    }
+
+    pub async fn remove_proofs(&self, proofs: &[cashu::Proof]) -> Result<()> {
+        let mut ys = Vec::with_capacity(proofs.len());
+        for proof in proofs {
+            ys.push(proof.y()?);
+        }
+        self.repo.delete_proofs(&ys).await
+    }
+
+    pub async fn reserve_debit(
+        &self,
+        amount: cashu::Amount,
+        now: TStamp,
+        deadline: TStamp,
+    ) -> Result<Vec<cashu::Proof>> {
+        let locked = self.mergelock.lock().await;
+        let (unspent_ys, _) = self.clean_local().await?;
+        let mut debit = self.merge(&locked, unspent_ys, now).await?;
+        let mut kinfos = HashMap::new();
+        let mut keysets = HashMap::new();
+        for kid in debit.iter().map(|p| p.keyset_id).collect::<HashSet<_>>() {
+            kinfos.insert(kid, self.wdc_cl.keyset_info(kid).await?);
+            keysets.insert(kid, self.wdc_cl.keys(kid).await?);
+        }
+        let unix_now = now.unix_timestamp().max(0) as u64;
+        debit.retain(|p| {
+            let kinfo = &kinfos[&p.keyset_id];
+            p.dleq.is_some()
+                && kinfo.unit == ecash::DEFAULT_CURRENCY_UNIT
+                && is_matured(kinfo.final_expiry, unix_now)
+        });
+        debit.sort_by_key(|p| p.amount);
+        let mut picked = pick(&debit, amount);
+        if total(&picked) != amount {
+            let plan =
+                swap_wallet::prepare_melt(&debit, &kinfos, amount, now).map_err(|e| match e {
+                    swap_wallet::Error::InsufficientBalance(held, needed) => {
+                        tracing::warn!("treasury holds {held} in debit, needs {needed}");
+                        Error::ServiceUnavailable(SUError::MeltOpSuspended(String::from(
+                            "insufficient treasury debit, try again later",
+                        )))
+                    }
+                    e => e.into(),
+                })?;
+            let inputs: Vec<cashu::Proof> = match plan {
+                swap_wallet::PaymentPlan::Ready { inputs } => inputs,
+                swap_wallet::PaymentPlan::NeedSwap { inputs, .. } => inputs,
+            }
+            .into_iter()
+            .cloned()
+            .collect();
+            let mut missing = amount;
+            let mut outputs = Vec::new();
+            for (kid, available) in swap_wallet::prepare_swap(&inputs, &kinfos)? {
+                let target = available.min(missing);
+                missing -= target;
+                outputs.push((kid, target));
+                outputs.push((kid, available - target));
+            }
+            let secrets = premint(outputs, &keysets)?;
+            let swapped = self.swap(inputs, secrets, &keysets, now).await?;
+            picked = pick(&swapped, amount);
+            if total(&picked) != amount {
+                return Err(Error::Internal(format!(
+                    "vault swap did not yield {amount} in debit"
+                )));
+            }
+        }
+        self.wdc_cl.reserve(picked.ys()?, deadline).await?;
+        Ok(picked)
     }
 
     pub async fn generate_token(&self, now: TStamp) -> Result<bcr_common::wallet::Token> {
@@ -168,6 +277,37 @@ impl Service {
         .with_memo(memo);
         Ok(token.into())
     }
+}
+
+fn premint(
+    plan: impl IntoIterator<Item = (cashu::Id, cashu::Amount)>,
+    keysets: &HashMap<cashu::Id, ecash::KeySet>,
+) -> Result<Vec<cashu::PreMint>> {
+    let mut secrets = Vec::new();
+    for (kid, amount) in plan {
+        let keyset = keysets.get(&kid).expect("plan keysets come from inputs");
+        let premint = cashu::PreMintSecrets::random(
+            kid,
+            amount,
+            &cashu::amount::SplitTarget::None,
+            &keys_utils::to_fee_and_amounts(keyset),
+        )?;
+        secrets.extend(premint.secrets);
+    }
+    Ok(secrets)
+}
+
+fn pick(proofs: &[cashu::Proof], amount: cashu::Amount) -> Vec<cashu::Proof> {
+    issued(proofs, |p| p.amount.to_u64(), amount.to_u64())
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn total(proofs: &[cashu::Proof]) -> cashu::Amount {
+    proofs
+        .iter()
+        .fold(cashu::Amount::ZERO, |total, p| total + p.amount)
 }
 
 #[cfg(test)]
@@ -584,5 +724,84 @@ mod tests {
         recovered.sort_by(|a, b| a.secret.cmp(&b.secret));
         expected.sort_by(|a, b| a.secret.cmp(&b.secret));
         assert_eq!(recovered, expected);
+    }
+
+    fn debit_and_credit() -> [(ecash::MintKeySetInfo, ecash::MintKeySet); 2] {
+        let debit = core_tests::generate_random_ecash_keyset();
+        let mut credit = core_tests::generate_random_ecash_keyset();
+        let expiry = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+        credit.0.final_expiry = Some(expiry.unix_timestamp() as u64);
+        [debit, credit]
+    }
+
+    #[tokio::test]
+    async fn reserve_debit_takes_the_exact_amount_and_swaps_only_when_it_has_to() {
+        let now = time::OffsetDateTime::now_utc();
+        for (held, amount, swaps, left) in [
+            (vec![8, 4, 4, 1], 12, 0, vec![1, 4]),
+            (vec![8, 8], 5, 1, vec![1, 2, 8]),
+        ] {
+            let [debit, credit] = debit_and_credit();
+            let kid = cashu::Id::from(debit.1.id);
+            let repo = VaultMap::default();
+            let proofs = [
+                issue_proofs(&debit.1, &held),
+                issue_proofs(&credit.1, &[16]),
+            ]
+            .concat();
+            repo.store_proofs(proofs).await.unwrap();
+            let mut wdc_cl = multi_signing_wdc_cl(vec![debit, credit], swaps, Vec::new(), |_| {});
+            wdc_cl
+                .expect_reserve()
+                .times(1)
+                .withf(move |_, deadline| *deadline == now)
+                .returning(|_, _| Ok(()));
+            let service = vault_service(repo.clone(), wdc_cl);
+
+            let picked = service
+                .reserve_debit(cashu::Amount::from(amount), now, now)
+                .await
+                .unwrap();
+
+            assert_eq!(total(&picked), cashu::Amount::from(amount));
+            assert!(picked
+                .iter()
+                .all(|p| p.keyset_id == kid && p.dleq.is_some()));
+            service.remove_proofs(&picked).await.unwrap();
+            assert_eq!(vault_amounts(&repo).await, [left, vec![16]].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn reserve_debit_never_falls_back_to_credit_or_reserved_debit() {
+        let now = time::OffsetDateTime::now_utc();
+        let [debit, credit] = debit_and_credit();
+        let taken = issue_proofs(&debit.1, &[8]);
+        let repo = VaultMap::default();
+        let proofs = [issue_proofs(&debit.1, &[4]), issue_proofs(&credit.1, &[16])].concat();
+        repo.store_proofs([proofs, taken.clone()].concat())
+            .await
+            .unwrap();
+        let reserved = taken.ys().unwrap();
+        let mut wdc_cl = multi_signing_wdc_cl(vec![debit, credit], 0, reserved, |_| {});
+        wdc_cl.expect_reserve().never();
+        let service = vault_service(repo, wdc_cl);
+
+        let err = service
+            .reserve_debit(cashu::Amount::from(5u64), now, now)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ServiceUnavailable(SUError::MeltOpSuspended(_))
+        ));
+
+        let balance = service.balance(now).await.unwrap();
+        let expected = Balance {
+            debit: cashu::Amount::from(4u64),
+            debit_reserved: cashu::Amount::from(8u64),
+            credit: cashu::Amount::from(16u64),
+        };
+        assert_eq!(balance, expected);
     }
 }

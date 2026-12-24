@@ -1,6 +1,6 @@
 // ----- standard library imports
 use std::{
-    collections::HashSet,
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     str::FromStr,
     sync::{Arc, Mutex},
 };
@@ -8,11 +8,14 @@ use std::{
 use bcr_common::{
     cashu::{self, ProofsMethods},
     client::admin::treasury::SUError,
-    core::mint::{issued, quote_id},
+    core::{
+        maturity,
+        mint::{issued, quote_id},
+    },
     ecash,
     wire::{
-        attestation as wire_attestation, clowder as wire_clowder, melt as wire_melt,
-        mint as wire_mint,
+        attestation as wire_attestation, clowder as wire_clowder, keys as wire_keys,
+        melt as wire_melt, mint as wire_mint,
     },
 };
 use bitcoin::secp256k1::PublicKey;
@@ -21,8 +24,8 @@ use uuid::Uuid;
 use crate::{
     error::{Error, Result},
     onchain::{
-        self, ClowderClient, DeniedMeltOperation, MintOperation, MintReclaim, MintStatus,
-        Repository, WildcatClient,
+        self, ClowderClient, CreditExchange, DeniedMeltOperation, MintOperation, MintReclaim,
+        MintStatus, Repository, ReserveMint, WildcatClient,
     },
     TStamp,
 };
@@ -40,6 +43,7 @@ pub struct Service {
     pub min_mint_threshold: bitcoin::Amount,
     pub mint_reclaim_fee: bitcoin::Amount,
     pub melt_fee_ppk: u64,
+    pub credit_exchange_fee_ppk: u64,
     pub min_feerate_sat_per_vb: f64,
     pub alpha_id: PublicKey,
     pub melts_in_flight: Mutex<HashSet<Uuid>>,
@@ -73,6 +77,92 @@ impl Service {
         request: wire_mint::OnchainMintQuoteRequest,
         now: TStamp,
     ) -> Result<wire_mint::OnchainMintQuoteResponse> {
+        let (_, response) = self.open_mint_quote(request, None, now).await?;
+        Ok(response)
+    }
+
+    pub async fn add_reserve(
+        &self,
+        request: wire_clowder::AddReserveRequest,
+        now: TStamp,
+    ) -> Result<wire_clowder::AddReserveResponse> {
+        let wire_clowder::AddReserveRequest { reserve_id, amount } = request;
+        let _claim = MeltClaim::acquire(&self.melts_in_flight, reserve_id)?;
+        if let Some(op) = self.repo.load_reserve_mintop(reserve_id).await? {
+            if op.target != amount {
+                return Err(Error::InvalidInput(format!(
+                    "reserve {reserve_id} already exists for {}",
+                    op.target
+                )));
+            }
+            return self.reserve_response(reserve_id, op).await;
+        }
+        let kid = self.wdc.get_active_keyset().await?;
+        let premints = self.premint(kid, amount.to_sat()).await?.secrets;
+        let request = wire_mint::OnchainMintQuoteRequest {
+            blinded_messages: premints
+                .iter()
+                .map(|premint| premint.blinded_message.clone())
+                .collect(),
+            wallet_key: bcr_common::core::generate_random_keypair().public_key(),
+            amount: Some(amount),
+        };
+        let reserve = ReserveMint {
+            reserve_id,
+            premints,
+        };
+        let (op, _) = self.open_mint_quote(request, Some(reserve), now).await?;
+        self.reserve_response(reserve_id, op).await
+    }
+
+    pub async fn get_reserve(&self, reserve_id: Uuid) -> Result<wire_clowder::AddReserveResponse> {
+        let op = self
+            .repo
+            .load_reserve_mintop(reserve_id)
+            .await?
+            .ok_or_else(|| Error::ResourceNotFound(reserve_id.to_string()))?;
+        self.reserve_response(reserve_id, op).await
+    }
+
+    async fn reserve_response(
+        &self,
+        reserve_id: Uuid,
+        op: MintOperation,
+    ) -> Result<wire_clowder::AddReserveResponse> {
+        let minted = match &op.status {
+            MintStatus::Paid { signatures } => signatures.iter().map(|s| s.amount.to_u64()).sum(),
+            _ => 0,
+        };
+        let status = if matches!(op.status, MintStatus::Pending { .. }) {
+            wire_clowder::AddReserveStatus::Pending
+        } else if minted != op.target.to_sat() {
+            wire_clowder::AddReserveStatus::FundingMismatch
+        } else {
+            let deposits = self
+                .clowder_cl
+                .mint_deposits(op.qid, op.kid, op.target, op.expiry)
+                .await?;
+            let deposit = deposits.iter().find(|d| d.counted).ok_or_else(|| {
+                Error::Internal(format!("reserve {reserve_id} is minted without a deposit"))
+            })?;
+            wire_clowder::AddReserveStatus::Completed {
+                outpoint: bitcoin::OutPoint::new(deposit.txid, deposit.vout),
+            }
+        };
+        Ok(wire_clowder::AddReserveResponse {
+            reserve_id,
+            address: op.recipient,
+            amount: op.target,
+            status,
+        })
+    }
+
+    async fn open_mint_quote(
+        &self,
+        request: wire_mint::OnchainMintQuoteRequest,
+        reserve: Option<ReserveMint>,
+        now: TStamp,
+    ) -> Result<(MintOperation, wire_mint::OnchainMintQuoteResponse)> {
         let blinds: Vec<_> = request
             .blinded_messages
             .iter()
@@ -139,22 +229,24 @@ impl Service {
             expiry,
             wallet_key: Some(request.wallet_key),
             reclaim: None,
+            reserve,
             status: MintStatus::Pending {
                 blinds: request.blinded_messages,
             },
         };
-        self.repo.store_mintop(mintop).await?;
+        self.repo.store_mintop(mintop.clone()).await?;
         let response = wire_mint::OnchainMintQuoteResponse {
             commitment,
             content,
         };
-        Ok(response)
+        Ok((mintop, response))
     }
 
     pub async fn create_onchain_melt_quote(
         &self,
         request: wire_melt::MeltQuoteOnchainRequest,
         now: TStamp,
+        vault: &dyn onchain::VaultService,
     ) -> Result<wire_melt::MeltQuoteOnchainResponse> {
         let wire_melt::MeltQuoteOnchainRequest {
             inputs,
@@ -200,19 +292,30 @@ impl Service {
             .verify_onchain_address(address.clone())
             .await?;
         let admin_fees = self.melt_fee(amount)?;
+        let credit = self.credit_inputs(&inputs.inputs, now).await?;
+        let credit_fee = credit
+            .values()
+            .try_fold(0u64, |total, amount| total.checked_add(*amount))
+            .and_then(|credit| maturity::credit_fee(credit, self.credit_exchange_fee_ppk))
+            .map(bitcoin::Amount::from_sat)
+            .ok_or_else(|| Error::InvalidInput(String::from("amount overflow")))?;
+        let fees = admin_fees
+            .checked_add(credit_fee)
+            .ok_or_else(|| Error::InvalidInput(String::from("amount overflow")))?;
         let outflow = amount
             .checked_add(network_fee)
             .ok_or_else(|| Error::InvalidInput(String::from("amount overflow")))?;
         let expected = outflow
-            .checked_add(admin_fees)
+            .checked_add(fees)
             .ok_or_else(|| Error::InvalidInput(String::from("amount overflow")))?;
         if input_total != expected {
             return Err(Error::InvalidInput(format!(
-                "inputs {} != amount {} + network_fee {} + melt_fee {} sats",
+                "inputs {} != amount {} + network_fee {} + melt_fee {} + credit_fee {} sats",
                 input_total.to_sat(),
                 amount.to_sat(),
                 network_fee.to_sat(),
                 admin_fees.to_sat(),
+                credit_fee.to_sat(),
             )));
         }
         // amount > dust (after fees)
@@ -247,6 +350,7 @@ impl Service {
             amount: target,
             network_fee,
             melt_fee: admin_fees,
+            credit_fee,
             expiry: expiry.unix_timestamp().max(0) as u64,
             wallet_key,
         };
@@ -256,12 +360,14 @@ impl Service {
             available: input_total.to_sat(),
             address: checked_address.to_string(),
             target,
-            fees: admin_fees.to_sat(),
+            fees: fees.to_sat(),
+            credit_fee: credit_fee.to_sat(),
             expiry,
             wallet_key: cashu::PublicKey::from(wallet_key),
             input_ys,
             fp_digest: inputs.attestation.fp_digest,
             commitment: None,
+            exchange: None,
             status: onchain::MeltStatus::Pending,
         };
         // insufficient funds in clowder
@@ -270,7 +376,9 @@ impl Service {
         if committed > reserve {
             return Err(self.deny_meltop(&op, now).await);
         }
-        let result = self.commit_meltop(&op, committed, &body, now).await;
+        let result = self
+            .commit_meltop(&op, committed, &body, credit, now, vault)
+            .await;
         if result.is_err() {
             if let Err(err) = self
                 .repo
@@ -303,7 +411,9 @@ impl Service {
         op: &onchain::MeltOperation,
         committed: bitcoin::Amount,
         body: &wire_melt::MeltQuoteOnchainResponseBody,
+        credit: BTreeMap<cashu::Id, u64>,
         now: TStamp,
+        vault: &dyn onchain::VaultService,
     ) -> Result<wire_melt::MeltQuoteOnchainResponse> {
         if committed > self.clowder_cl.get_onchain_reserve().await? {
             return Err(self.deny_meltop(op, now).await);
@@ -311,12 +421,70 @@ impl Service {
         self.wdc
             .reserve_inputs(op.input_ys.clone(), op.expiry)
             .await?;
+        let exchange = self.exchange_credit(op, credit, now, vault).await?;
         let (content, commitment) = self.clowder_cl.sign_onchain_melt_response(body).await?;
-        self.repo.set_meltop_commitment(op.qid, commitment).await?;
+        self.repo
+            .set_meltop_commitment(op.qid, commitment, exchange)
+            .await?;
         Ok(wire_melt::MeltQuoteOnchainResponse {
             content,
             commitment,
         })
+    }
+
+    async fn credit_inputs(
+        &self,
+        inputs: &[wire_keys::ProofFingerprint],
+        now: TStamp,
+    ) -> Result<BTreeMap<cashu::Id, u64>> {
+        let mut totals = BTreeMap::<cashu::Id, u64>::new();
+        for fp in inputs {
+            let total = totals.entry(fp.keyset_id.into()).or_default();
+            *total = total
+                .checked_add(fp.amount)
+                .ok_or_else(|| Error::InvalidInput(String::from("amount overflow")))?;
+        }
+        let now = now.unix_timestamp().max(0) as u64;
+        let mut credit = BTreeMap::new();
+        for (kid, total) in totals {
+            let info = self.wdc.keyset_info(kid).await?;
+            if !maturity::is_matured(info.final_expiry, now) {
+                credit.insert(kid, total);
+            }
+        }
+        Ok(credit)
+    }
+
+    async fn exchange_credit(
+        &self,
+        op: &onchain::MeltOperation,
+        credit: BTreeMap<cashu::Id, u64>,
+        now: TStamp,
+        vault: &dyn onchain::VaultService,
+    ) -> Result<Option<CreditExchange>> {
+        if credit.is_empty() {
+            return Ok(None);
+        }
+        let debit = credit.values().sum::<u64>() - op.credit_fee;
+        let mut premints = Vec::new();
+        for (kid, amount) in credit {
+            premints.extend(self.premint(kid, amount).await?.secrets);
+        }
+        let proofs = vault
+            .reserve_debit(cashu::Amount::from(debit), now, op.expiry)
+            .await?;
+        Ok(Some(CreditExchange { premints, proofs }))
+    }
+
+    async fn premint(&self, kid: cashu::Id, amount: u64) -> Result<cashu::PreMintSecrets> {
+        let keyset = self.wdc.keyset(kid).await?;
+        let premint = cashu::PreMintSecrets::random(
+            kid,
+            cashu::Amount::from(amount),
+            &cashu::amount::SplitTarget::None,
+            &bcr_wdc_utils::keys::to_fee_and_amounts(&keyset),
+        )?;
+        Ok(premint)
     }
 
     async fn deny_meltop(&self, op: &onchain::MeltOperation, now: TStamp) -> Error {
@@ -423,7 +591,19 @@ impl Service {
         // attestation was authenticated at quote time; op.fp_digest binds these proofs to it
         let unchecked = bitcoin::Address::from_str(&op.address)?;
         let recipient = self.clowder_cl.verify_onchain_address(unchecked).await?;
-        let fees_pre = generate_fee_premints(&self.wdc, &c_inputs, op.fees).await?;
+        let (credit_stored, credit) = self.sign_credit(op.exchange.as_ref()).await?;
+        let exchange_proofs = op
+            .exchange
+            .as_ref()
+            .map(|exchange| exchange.proofs.clone())
+            .unwrap_or_default();
+        let burned: Vec<_> = c_inputs.iter().chain(&exchange_proofs).cloned().collect();
+        let debit: Vec<_> = burned
+            .iter()
+            .filter(|p| credit_stored.iter().all(|s| s.keyset_id != p.keyset_id))
+            .cloned()
+            .collect();
+        let fees_pre = generate_fee_premints(&self.wdc, &debit, op.fees - op.credit_fee).await?;
         let fees_signatures = self.wdc.sign(fees_pre.blinded_messages()).await?;
         let keyset = self.wdc.keyset(fees_pre.keyset_id).await?;
         let fees = extract_proofs(fees_pre, fees_signatures.clone(), &keyset)?;
@@ -435,16 +615,23 @@ impl Service {
             target: op.target,
             network_fee,
             address: recipient,
-            inputs: c_inputs.clone(),
+            inputs: c_inputs,
             fees: fees_signatures,
             commitment,
+            credit_stored,
+            exchange_proofs: exchange_proofs.clone(),
         };
         let txid = self.clowder_cl.melt_onchain(order).await?;
-        if let Err(e) = self.wdc.burn(c_inputs).await {
+        if let Err(e) = self.wdc.burn(burned).await {
             tracing::warn!("failed to mirror burn after settling melt {qid}: {e}");
         }
-        if let Err(e) = vault.store_proofs(fees).await {
-            tracing::warn!("failed to store fee proofs after settling melt {qid}: {e}");
+        if let Err(e) = vault.store_proofs([fees, credit].concat()).await {
+            tracing::warn!("failed to store proofs after settling melt {qid}: {e}");
+        }
+        if !exchange_proofs.is_empty() {
+            if let Err(e) = vault.remove_proofs(&exchange_proofs).await {
+                tracing::warn!("failed to remove burned proofs after settling melt {qid}: {e}");
+            }
         }
         let new = onchain::MeltStatus::Paid { tx: txid };
         if let Err(e) = self.repo.update_meltop_status(qid, new).await {
@@ -452,6 +639,40 @@ impl Service {
         }
         let response = wire_melt::MeltOnchainResponse { txid };
         Ok(response)
+    }
+
+    async fn sign_credit(
+        &self,
+        exchange: Option<&CreditExchange>,
+    ) -> Result<(Vec<cashu::BlindSignature>, Vec<cashu::Proof>)> {
+        let Some(exchange) = exchange else {
+            return Ok((vec![], vec![]));
+        };
+        let signatures = self.wdc.sign(exchange.blinds()).await?;
+        let proofs = self.unblind(&exchange.premints, &signatures).await?;
+        Ok((signatures, proofs))
+    }
+
+    pub async fn unblind(
+        &self,
+        premints: &[cashu::PreMint],
+        signatures: &[cashu::BlindSignature],
+    ) -> Result<Vec<cashu::Proof>> {
+        let mut keysets = HashMap::new();
+        let mut proofs = Vec::with_capacity(signatures.len());
+        for (signature, premint) in signatures.iter().zip(premints) {
+            let kid = signature.keyset_id;
+            if let Entry::Vacant(entry) = keysets.entry(kid) {
+                entry.insert(self.wdc.keyset(kid).await?);
+            }
+            let proof = bcr_common::core::signature::unblind_ecash_signature(
+                &keysets[&kid],
+                premint.clone(),
+                signature.clone(),
+            )?;
+            proofs.push(proof);
+        }
+        Ok(proofs)
     }
 
     pub async fn mint_onchain(
@@ -769,6 +990,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -821,12 +1043,14 @@ mod tests {
                 expiry: time::OffsetDateTime::now_utc(),
                 wallet_key: None,
                 reclaim: None,
+                reserve: None,
                 status,
             };
             let qid = op.qid;
             repo.expect_load_mintop().returning(move |_| Ok(op.clone()));
             let deposit = wire_mint::OnchainMintDeposit {
                 txid: bitcoin::Txid::from_byte_array([1; 32]),
+                vout: 0,
                 amount: bitcoin::Amount::from_sat(12),
                 confirmations: 2,
                 counted: true,
@@ -848,6 +1072,7 @@ mod tests {
                 min_mint_threshold: bitcoin::Amount::ZERO,
                 mint_reclaim_fee: bitcoin::Amount::ZERO,
                 melt_fee_ppk: 10,
+                credit_exchange_fee_ppk: 0,
                 min_feerate_sat_per_vb: 1.0,
                 alpha_id: core::generate_random_keypair().public_key(),
                 melts_in_flight: Default::default(),
@@ -875,6 +1100,7 @@ mod tests {
             expiry: time::OffsetDateTime::now_utc(),
             wallet_key: Some(wallet.public_key()),
             reclaim: None,
+            reserve: None,
             status: MintStatus::Paid { signatures: vec![] },
         };
         let qid = op.qid;
@@ -916,6 +1142,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::from_sat(3),
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -949,6 +1176,7 @@ mod tests {
             expiry: time::OffsetDateTime::now_utc(),
             wallet_key: Some(wallet.public_key()),
             reclaim: None,
+            reserve: None,
             status: MintStatus::Expired,
         }));
         let stored = op.clone();
@@ -1002,6 +1230,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1037,6 +1266,7 @@ mod tests {
             expiry: time::OffsetDateTime::now_utc(),
             wallet_key: Some(wallet.public_key()),
             reclaim: None,
+            reserve: None,
             status: MintStatus::Paid { signatures: vec![] },
         };
         let qid = op.qid;
@@ -1050,6 +1280,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1105,6 +1336,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1153,6 +1385,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::from_sat(1000),
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1180,6 +1413,10 @@ mod tests {
         let mut wdc = MockWildcatClient::new();
         let mut repo = MockRepository::new();
         let mut clowder = MockClowderClient::new();
+        wdc.expect_keyset_info().returning(|_| {
+            let (info, _) = core_tests::generate_random_ecash_keyset();
+            Ok(info.into())
+        });
         wdc.expect_verify_fingerprints()
             .times(1)
             .returning(|_| Ok(()));
@@ -1225,6 +1462,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1244,7 +1482,11 @@ mod tests {
             wallet_key: core::generate_random_keypair().public_key(),
         };
         let response = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await;
         assert!(matches!(response, Err(Error::ServiceUnavailable(_))));
     }
@@ -1254,6 +1496,10 @@ mod tests {
         let mut wdc = MockWildcatClient::new();
         let mut repo = MockRepository::new();
         let mut clowder = MockClowderClient::new();
+        wdc.expect_keyset_info().returning(|_| {
+            let (info, _) = core_tests::generate_random_ecash_keyset();
+            Ok(info.into())
+        });
         wdc.expect_verify_fingerprints()
             .times(1)
             .returning(|_| Ok(()));
@@ -1296,7 +1542,7 @@ mod tests {
             });
         repo.expect_set_meltop_commitment()
             .times(1)
-            .returning(|_, _| Ok(()));
+            .returning(|_, _, _| Ok(()));
         clowder
             .expect_authenticate_attestation()
             .times(1)
@@ -1310,6 +1556,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1329,7 +1576,11 @@ mod tests {
             wallet_key: core::generate_random_keypair().public_key(),
         };
         service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap();
     }
@@ -1357,6 +1608,8 @@ mod tests {
             target: bitcoin::Amount::from_sat(8),
             expiry: time::OffsetDateTime::now_utc() + time::Duration::seconds(3600),
             fees: 0,
+            credit_fee: 0,
+            exchange: None,
             wallet_key: core::generate_random_keypair().public_key().into(),
             input_ys,
             fp_digest: wire_attestation::fp_digest(
@@ -1416,6 +1669,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1454,6 +1708,8 @@ mod tests {
             target: bitcoin::Amount::from_sat(8),
             expiry: time::OffsetDateTime::now_utc() + time::Duration::seconds(3600),
             fees: 0,
+            credit_fee: 0,
+            exchange: None,
             wallet_key: core::generate_random_keypair().public_key().into(),
             input_ys,
             fp_digest: [1u8; 32],
@@ -1484,6 +1740,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1522,6 +1779,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1541,7 +1799,11 @@ mod tests {
             wallet_key: core::generate_random_keypair().public_key(),
         };
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1569,6 +1831,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1623,6 +1886,8 @@ mod tests {
             target: bitcoin::Amount::from_sat(5),
             expiry: time::OffsetDateTime::now_utc() + time::Duration::seconds(3600),
             fees: 2,
+            credit_fee: 0,
+            exchange: None,
             wallet_key: core::generate_random_keypair().public_key().into(),
             input_ys,
             fp_digest: wire_attestation::fp_digest(
@@ -1689,6 +1954,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1714,6 +1980,10 @@ mod tests {
             .expect_verify_onchain_address()
             .returning(|addr| Ok(addr.assume_checked()));
         wdc.expect_verify_fingerprints().returning(|_| Ok(()));
+        wdc.expect_keyset_info().returning(|_| {
+            let (info, _) = core_tests::generate_random_ecash_keyset();
+            Ok(info.into())
+        });
         wdc.expect_check_spendable().returning(|ys| {
             Ok(ys
                 .into_iter()
@@ -1741,6 +2011,7 @@ mod tests {
             min_mint_threshold: bitcoin::Amount::ZERO,
             mint_reclaim_fee: bitcoin::Amount::ZERO,
             melt_fee_ppk: 10,
+            credit_exchange_fee_ppk: 0,
             min_feerate_sat_per_vb: 1.0,
             alpha_id: core::generate_random_keypair().public_key(),
             melts_in_flight: Default::default(),
@@ -1801,7 +2072,11 @@ mod tests {
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[512, 512], 800, 200);
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         let msg = match err {
@@ -1819,7 +2094,11 @@ mod tests {
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[512], u64::MAX, u64::MAX);
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -1831,7 +2110,11 @@ mod tests {
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[128, 16], 100, 43);
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         let msg = match err {
@@ -1852,7 +2135,11 @@ mod tests {
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[512, 256, 128, 64, 32, 16, 8, 4, 2, 1], 800, 215);
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         let msg = match err {
@@ -1887,7 +2174,11 @@ mod tests {
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[512, 512], 800, 216);
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -1919,7 +2210,11 @@ mod tests {
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[512, 512], 800, 216);
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Error::ServiceUnavailable(_)));
@@ -1949,11 +2244,16 @@ mod tests {
                 conflicts -= 1;
                 Err(Error::TxConflict)
             });
-        repo.expect_set_meltop_commitment().returning(|_, _| Ok(()));
+        repo.expect_set_meltop_commitment()
+            .returning(|_, _, _| Ok(()));
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[512, 512], 800, 216);
         service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap();
     }
@@ -1975,7 +2275,11 @@ mod tests {
         let service = melt_service(wdc, repo, clowder);
         let request = melt_quote_request(&[512, 512], 800, 216);
         let err = service
-            .create_onchain_melt_quote(request, time::OffsetDateTime::now_utc())
+            .create_onchain_melt_quote(
+                request,
+                time::OffsetDateTime::now_utc(),
+                &MockVaultService::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Error::DB(_)));
@@ -2018,6 +2322,8 @@ mod tests {
             target: bitcoin::Amount::from_sat(8),
             expiry: time::OffsetDateTime::now_utc() + time::Duration::seconds(3600),
             fees: 0,
+            credit_fee: 0,
+            exchange: None,
             wallet_key: core::generate_random_keypair().public_key().into(),
             input_ys: proofs.ys().unwrap(),
             fp_digest: wire_attestation::fp_digest(
@@ -2186,5 +2492,319 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::ServiceUnavailable(_)));
+    }
+
+    fn credit_keyset() -> (ecash::KeySetInfo, ecash::MintKeySet) {
+        let (info, keyset) = core_tests::generate_random_ecash_keyset();
+        let mut info = ecash::KeySetInfo::from(info);
+        let expiry = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+        info.final_expiry = Some(expiry.unix_timestamp() as u64);
+        (info, keyset)
+    }
+
+    fn sum(amounts: impl IntoIterator<Item = Amount>) -> u64 {
+        amounts.into_iter().map(|a| a.to_u64()).sum()
+    }
+
+    fn sign_with(wdc: &mut MockWildcatClient, keysets: Vec<ecash::MintKeySet>) {
+        let served = keysets.clone();
+        wdc.expect_keyset().returning(move |kid| {
+            let keyset = served.iter().find(|k| cashu::Id::from(k.id) == kid);
+            Ok(bcr_wdc_utils::keys::to_keyset(keyset.unwrap(), None))
+        });
+        wdc.expect_sign().returning(move |blinds| {
+            Ok(blinds
+                .iter()
+                .map(|b| {
+                    let keyset = keysets
+                        .iter()
+                        .find(|k| cashu::Id::from(k.id) == b.keyset_id);
+                    core::signature::sign_ecash(keyset.unwrap(), b).unwrap()
+                })
+                .collect())
+        });
+    }
+
+    fn credit_melt_mocks(
+        info: ecash::KeySetInfo,
+    ) -> (MockWildcatClient, MockRepository, MockClowderClient) {
+        let mut wdc = MockWildcatClient::new();
+        wdc.expect_keyset_info().returning(move |kid| {
+            let (debit, _) = core_tests::generate_random_ecash_keyset();
+            Ok(if cashu::Id::from(info.id) == kid {
+                info.clone()
+            } else {
+                debit.into()
+            })
+        });
+        let (_, _, mut clowder) = melt_quote_mocks();
+        clowder
+            .expect_estimate_onchain_tx()
+            .returning(|_, _| Ok(dummy_estimate(200, 1.0)));
+        clowder
+            .expect_get_onchain_reserve()
+            .returning(|| Ok(bitcoin::Amount::from_sat(100_000)));
+        wdc.expect_verify_fingerprints().returning(|_| Ok(()));
+        wdc.expect_verify_proofs().returning(|_| Ok(()));
+        wdc.expect_reserve_inputs().returning(|_, _| Ok(()));
+        wdc.expect_check_spendable().returning(|ys| {
+            Ok(ys
+                .into_iter()
+                .map(|y| cashu::ProofState {
+                    y,
+                    state: cashu::State::Unspent,
+                    witness: None,
+                })
+                .collect())
+        });
+        (wdc, MockRepository::new(), clowder)
+    }
+
+    fn credit_melt_request(
+        proofs: &[cashu::Proof],
+        amount: u64,
+        network_fee: u64,
+    ) -> wire_melt::MeltQuoteOnchainRequest {
+        let mut request = melt_quote_request(&[1], amount, network_fee);
+        request.inputs.inputs = wire_attestation::project_to_fingerprints(proofs).unwrap();
+        request.inputs.attestation.fp_digest = wire_attestation::fp_digest(&request.inputs.inputs);
+        request
+    }
+
+    #[tokio::test]
+    async fn a_credit_melt_burns_treasury_debit_and_a_retry_keeps_the_same_credit() {
+        let (info, credit) = credit_keyset();
+        let (_, debit) = core_tests::generate_random_ecash_keyset();
+        let (credit_kid, debit_kid) = (cashu::Id::from(credit.id), cashu::Id::from(debit.id));
+        let inputs = core_tests::generate_random_ecash_proofs(&credit, &[Amount::from(512u64); 2]);
+        let held = core_tests::generate_random_ecash_proofs(
+            &debit,
+            &[512u64, 256, 128, 64, 32, 16, 4, 1].map(Amount::from),
+        );
+        let (mut wdc, mut repo, mut clowder) = credit_melt_mocks(info);
+        sign_with(&mut wdc, vec![credit, debit]);
+        wdc.expect_burn()
+            .withf(|burned| sum(burned.iter().map(|p| p.amount)) == 1024 + 1013)
+            .times(1)
+            .returning(|_| Ok(()));
+        let stored = Arc::new(Mutex::new(None::<onchain::MeltOperation>));
+        let db = stored.clone();
+        repo.expect_reserve_meltop().returning(move |op, _, _| {
+            let outflow = op.outflow().unwrap();
+            assert_eq!(outflow, bitcoin::Amount::from_sat(1005));
+            *db.lock().unwrap() = Some(op);
+            Ok(outflow)
+        });
+        let db = stored.clone();
+        repo.expect_set_meltop_commitment()
+            .returning(move |_, commitment, exchange| {
+                let mut op = db.lock().unwrap();
+                let op = op.as_mut().unwrap();
+                op.commitment = Some(commitment);
+                op.exchange = exchange;
+                Ok(())
+            });
+        let db = stored.clone();
+        repo.expect_load_meltop()
+            .returning(move |_| Ok(db.lock().unwrap().clone().unwrap()));
+        repo.expect_update_meltop_status()
+            .times(1)
+            .returning(|_, _| Ok(()));
+        clowder
+            .expect_sign_onchain_melt_response()
+            .withf(|body| body.credit_fee == bitcoin::Amount::from_sat(11))
+            .returning(|_| {
+                let signature =
+                    bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap();
+                Ok((String::new(), signature))
+            });
+        let orders = Arc::new(Mutex::new(Vec::<onchain::MeltOnchainOrder>::new()));
+        let sent = orders.clone();
+        clowder
+            .expect_melt_onchain()
+            .times(2)
+            .returning(move |order| {
+                let mut sent = sent.lock().unwrap();
+                sent.push(order);
+                if sent.len() == 1 {
+                    return Err(Error::Internal(String::from("timeout")));
+                }
+                Ok(bitcoin::Txid::from_slice(&[7; 32]).unwrap())
+            });
+        let mut vault = MockVaultService::new();
+        let picked = held.clone();
+        vault
+            .expect_reserve_debit()
+            .withf(|amount, _, _| *amount == Amount::from(1013u64))
+            .times(1)
+            .returning(move |_, _, _| Ok(picked.clone()));
+        vault
+            .expect_store_proofs()
+            .withf(move |proofs| {
+                let of = |kid| {
+                    let proofs = proofs.iter().filter(|p| p.keyset_id == kid);
+                    sum(proofs.map(|p| p.amount))
+                };
+                of(credit_kid) == 1024 && of(debit_kid) == 8
+            })
+            .times(1)
+            .returning(|_| Ok(()));
+        let burned = held.clone();
+        vault
+            .expect_remove_proofs()
+            .withf(move |proofs| proofs == burned)
+            .times(1)
+            .returning(|_| Ok(()));
+        let mut service = melt_service(wdc, repo, clowder);
+        service.credit_exchange_fee_ppk = 10;
+        let now = time::OffsetDateTime::now_utc();
+
+        service
+            .create_onchain_melt_quote(credit_melt_request(&inputs, 800, 205), now, &vault)
+            .await
+            .unwrap();
+        let quote = stored.lock().unwrap().as_ref().unwrap().qid;
+        let request = wire_melt::MeltOnchainRequest {
+            quote,
+            inputs: inputs
+                .into_iter()
+                .map(|p| ecash::Proof::try_from(p).unwrap())
+                .collect(),
+        };
+        service
+            .melt_onchain(request.clone(), now, &vault)
+            .await
+            .unwrap_err();
+        service.melt_onchain(request, now, &vault).await.unwrap();
+
+        let orders = orders.lock().unwrap();
+        for order in orders.iter() {
+            assert_eq!(order.exchange_proofs, held);
+            assert_eq!(sum(order.credit_stored.iter().map(|s| s.amount)), 1024);
+            assert!(order
+                .credit_stored
+                .iter()
+                .all(|s| s.keyset_id == credit_kid));
+            assert!(order.fees.iter().all(|s| s.keyset_id == debit_kid));
+        }
+        let signed = |order: &onchain::MeltOnchainOrder| {
+            let signatures = order.credit_stored.iter();
+            signatures.map(|s| s.c).collect::<Vec<_>>()
+        };
+        assert_eq!(signed(&orders[0]), signed(&orders[1]));
+    }
+
+    #[tokio::test]
+    async fn a_credit_melt_is_not_quoted_without_treasury_debit() {
+        let (info, credit) = credit_keyset();
+        let inputs = core_tests::generate_random_ecash_proofs(&credit, &[Amount::from(512u64); 2]);
+        let (mut wdc, mut repo, mut clowder) = credit_melt_mocks(info);
+        sign_with(&mut wdc, vec![credit]);
+        repo.expect_reserve_meltop()
+            .returning(|op, _, _| Ok(op.outflow().unwrap()));
+        repo.expect_update_meltop_status()
+            .with(
+                always(),
+                function(|s| matches!(s, onchain::MeltStatus::Canceled)),
+            )
+            .times(1)
+            .returning(|_, _| Ok(()));
+        clowder.expect_sign_onchain_melt_response().never();
+        let mut vault = MockVaultService::new();
+        vault
+            .expect_reserve_debit()
+            .returning(|_, _, _| Err(Error::ServiceUnavailable(SUError::Unknown)));
+        let service = melt_service(wdc, repo, clowder);
+        let err = service
+            .create_onchain_melt_quote(
+                credit_melt_request(&inputs, 800, 216),
+                time::OffsetDateTime::now_utc(),
+                &vault,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::ServiceUnavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn add_reserve_opens_one_mint_quote_per_reserve_id() {
+        let (_, keyset) = core_tests::generate_random_ecash_keyset();
+        let kid = cashu::Id::from(keyset.id);
+        let mut wdc = MockWildcatClient::new();
+        wdc.expect_get_active_keyset().returning(move || Ok(kid));
+        sign_with(&mut wdc, vec![keyset]);
+        let mut clowder = MockClowderClient::new();
+        clowder
+            .expect_request_onchain_mint_address()
+            .times(1)
+            .returning(|_, _| {
+                let address = bitcoin::Address::from_str("1BwBExCU5qfkt1G7rqX8zDkKhhGe2p9Fdb");
+                Ok(address.unwrap().assume_checked())
+            });
+        clowder.expect_sign_onchain_mint_response().returning(|_| {
+            let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap();
+            Ok((String::new(), signature))
+        });
+        let txid = bitcoin::Txid::from_slice(&[7; 32]).unwrap();
+        clowder.expect_mint_deposits().returning(move |_, _, _, _| {
+            Ok(vec![wire_mint::OnchainMintDeposit {
+                txid,
+                vout: 3,
+                amount: bitcoin::Amount::from_sat(1000),
+                confirmations: 6,
+                counted: true,
+            }])
+        });
+        let stored = Arc::new(Mutex::new(None::<MintOperation>));
+        let mut repo = MockRepository::new();
+        let db = stored.clone();
+        repo.expect_store_mintop().times(1).returning(move |op| {
+            *db.lock().unwrap() = Some(op);
+            Ok(())
+        });
+        let db = stored.clone();
+        repo.expect_load_reserve_mintop()
+            .returning(move |_| Ok(db.lock().unwrap().clone()));
+        let service = melt_service(wdc, repo, clowder);
+        let now = time::OffsetDateTime::now_utc();
+        let mut request = wire_clowder::AddReserveRequest {
+            reserve_id: Uuid::new_v4(),
+            amount: bitcoin::Amount::from_sat(1000),
+        };
+
+        let added = service.add_reserve(request.clone(), now).await.unwrap();
+        assert_eq!(added.status, wire_clowder::AddReserveStatus::Pending);
+        let again = service.add_reserve(request.clone(), now).await.unwrap();
+        assert_eq!(again, added);
+        request.amount = bitcoin::Amount::from_sat(999);
+        let err = service.add_reserve(request.clone(), now).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        let premints = stored.lock().unwrap().as_ref().unwrap().reserve.clone();
+        let amounts: Vec<_> = premints
+            .unwrap()
+            .premints
+            .iter()
+            .map(|p| p.amount)
+            .collect();
+        assert_eq!(sum(amounts.iter().copied()), 1000);
+        for (minted, status) in [
+            (
+                amounts.clone(),
+                wire_clowder::AddReserveStatus::Completed {
+                    outpoint: bitcoin::OutPoint::new(txid, 3),
+                },
+            ),
+            (
+                amounts[1..].to_vec(),
+                wire_clowder::AddReserveStatus::FundingMismatch,
+            ),
+        ] {
+            stored.lock().unwrap().as_mut().unwrap().status = MintStatus::Paid {
+                signatures: signatures_test::generate_signatures(kid, &minted),
+            };
+            let reserve = service.get_reserve(request.reserve_id).await.unwrap();
+            assert_eq!(reserve.status, status);
+        }
     }
 }

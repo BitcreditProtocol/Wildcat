@@ -130,4 +130,9 @@ impl vault::WildcatClient for WildcatCl {
         let signatures = self.core.swap(inputs, outputs, commitment).await?;
         Ok(signatures.into_iter().map(From::from).collect())
     }
+    async fn reserve(&self, ys: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()> {
+        let ys = ys.into_iter().map(|y| *y).collect();
+        self.core.reserve(ys, deadline).await?;
+        Ok(())
+    }
 }

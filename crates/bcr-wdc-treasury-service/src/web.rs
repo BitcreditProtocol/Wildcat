@@ -70,9 +70,10 @@ pub async fn offline_exchange(
     Ok(Json(response))
 }
 
-#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, cache))]
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl, vault_srvc, cache))]
 pub async fn melt_quote_onchain(
     State(ctrl): State<Arc<onchain::Service>>,
+    State(vault_srvc): State<Arc<vault::Service>>,
     State(cache): State<Arc<dyn nut19::Cache>>,
     Json(request): Json<wire_melt::MeltQuoteOnchainRequest>,
 ) -> Result<Json<wire_melt::MeltQuoteOnchainResponse>> {
@@ -82,7 +83,8 @@ pub async fn melt_quote_onchain(
         let response = nut19::onchain::melt_quote::blob_to_response(blob);
         return Ok(Json(response));
     }
-    let response = ctrl.create_onchain_melt_quote(request, now).await?;
+    let vault = onchain::VaultSrvc { vault: vault_srvc };
+    let response = ctrl.create_onchain_melt_quote(request, now, &vault).await?;
     let blob = nut19::onchain::melt_quote::response_to_blob(&response);
     cache.store_and_clean(key, blob, now).await;
     Ok(Json(response))
@@ -123,6 +125,7 @@ pub async fn melt_onchain_config(
 ) -> Result<Json<wire_melt::MeltOnchainConfigResponse>> {
     let response = wire_melt::MeltOnchainConfigResponse {
         melt_fee_ppk: ctrl.melt_fee_ppk,
+        credit_exchange_fee_ppk: ctrl.credit_exchange_fee_ppk,
     };
     Ok(Json(response))
 }

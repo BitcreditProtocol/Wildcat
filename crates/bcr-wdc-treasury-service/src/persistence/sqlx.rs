@@ -1047,6 +1047,8 @@ struct OnChainMintOpBlobV2 {
     op: OnChainMintOpBlobV1,
     wallet_key: secp256k1::PublicKey,
     reclaim: Option<MintReclaimBlob>,
+    #[serde(default)]
+    reserve: Option<onchain::ReserveMint>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1118,6 +1120,7 @@ fn onchain_mintop_to_row(
             op: blob_v1,
             wallet_key,
             reclaim: op.reclaim.map(MintReclaimBlob::try_from).transpose()?,
+            reserve: op.reserve,
         }),
         None => OnChainMintOpBlob::V1(blob_v1),
     };
@@ -1131,11 +1134,14 @@ fn onchain_mintop_from_row(
     expiry: TStamp,
     blob: OnChainMintOpBlob,
 ) -> Result<onchain::MintOperation> {
-    let (blob, wallet_key, reclaim) = match blob {
-        OnChainMintOpBlob::V1(blob) => (blob, None, None),
-        OnChainMintOpBlob::V2(blob) => {
-            (blob.op, Some(blob.wallet_key), blob.reclaim.map(Into::into))
-        }
+    let (blob, wallet_key, reclaim, reserve) = match blob {
+        OnChainMintOpBlob::V1(blob) => (blob, None, None, None),
+        OnChainMintOpBlob::V2(blob) => (
+            blob.op,
+            Some(blob.wallet_key),
+            blob.reclaim.map(Into::into),
+            blob.reserve,
+        ),
     };
     let OnChainMintOpBlobV1 {
         blinds,
@@ -1170,6 +1176,7 @@ fn onchain_mintop_from_row(
         target,
         wallet_key,
         reclaim,
+        reserve,
     };
     Ok(op)
 }
@@ -1186,10 +1193,14 @@ struct OnChainMeltOpBlobV1 {
     pub target: bitcoin::Amount,
     pub available: u64,
     pub fees: u64,
+    #[serde(default)]
+    pub credit_fee: u64,
     // network fees = available - target - fees
     pub wallet_key: secp256k1::PublicKey,
     pub fp_digest: [u8; 32],
     pub commitment: Option<secp256k1::schnorr::Signature>,
+    #[serde(default)]
+    pub exchange: Option<onchain::CreditExchange>,
     pub tx: Option<bitcoin::Txid>,
 }
 
@@ -1208,6 +1219,8 @@ fn onchain_meltop_to_row(
         target: op.target,
         commitment: op.commitment,
         fees: op.fees,
+        credit_fee: op.credit_fee,
+        exchange: op.exchange,
         wallet_key: *op.wallet_key.deref(),
         fp_digest: op.fp_digest,
         tx: None,
@@ -1233,18 +1246,18 @@ fn onchain_meltop_from_row(
         .into_iter()
         .map(|y_str| cashu::PublicKey::from_str(&y_str).map_err(|e| Error::DB(anyhow!(e))))
         .collect::<Result<_>>()?;
-    let (address, target, available, fees, wallet_key, fp_digest, commitment, tx) = match blob {
-        OnChainMeltOpBlob::V1(blob) => (
-            blob.address,
-            blob.target,
-            blob.available,
-            blob.fees,
-            blob.wallet_key,
-            blob.fp_digest,
-            blob.commitment,
-            blob.tx,
-        ),
-    };
+    let OnChainMeltOpBlob::V1(OnChainMeltOpBlobV1 {
+        address,
+        target,
+        available,
+        fees,
+        credit_fee,
+        wallet_key,
+        fp_digest,
+        commitment,
+        exchange,
+        tx,
+    }) = blob;
     let status = match op_status {
         onchain::MeltStatusDiscriminants::Pending => onchain::MeltStatus::Pending,
         onchain::MeltStatusDiscriminants::Paid => {
@@ -1262,8 +1275,10 @@ fn onchain_meltop_from_row(
         target,
         available,
         fees,
+        credit_fee,
         wallet_key: cashu::PublicKey::from(wallet_key),
         commitment,
+        exchange,
         fp_digest,
         expiry,
         input_ys,
@@ -1396,6 +1411,29 @@ impl onchain::Repository for DBOnChain {
             .map_err(|e| Error::DB(anyhow!(e)))?;
         let op = onchain_mintop_from_row(row.qid, status, row.expiry, row.blob.0)?;
         Ok(op)
+    }
+
+    async fn load_reserve_mintop(
+        &self,
+        reserve_id: Uuid,
+    ) -> Result<Option<onchain::MintOperation>> {
+        let result = sqlx::query!(
+            r#"
+            SELECT qid, expiry, status, blob as "blob: Json<OnChainMintOpBlob>"
+            FROM treasury_onchain_mint_ops
+            WHERE blob#>>'{data,reserve,reserve_id}' = $1
+            "#,
+            reserve_id.to_string()
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::DB(anyhow!(e)))?;
+        let Some(row) = result else {
+            return Ok(None);
+        };
+        let status = onchain::MintStatusDiscriminants::from_str(&row.status)
+            .map_err(|e| Error::DB(anyhow!(e)))?;
+        onchain_mintop_from_row(row.qid, status, row.expiry, row.blob.0).map(Some)
     }
 
     async fn list_pending_mintops(&self) -> Result<Vec<Uuid>> {
@@ -1567,17 +1605,20 @@ impl onchain::Repository for DBOnChain {
         &self,
         qid: Uuid,
         commitment: secp256k1::schnorr::Signature,
+        exchange: Option<onchain::CreditExchange>,
     ) -> Result<()> {
         let commitment = serde_json::to_value(commitment).map_err(|e| Error::DB(anyhow!(e)))?;
+        let exchange = serde_json::to_value(exchange).map_err(|e| Error::DB(anyhow!(e)))?;
         let result = sqlx::query!(
             r#"
             UPDATE treasury_onchain_melt_ops
-            SET blob = jsonb_set(blob, '{data,commitment}', $2)
+            SET blob = jsonb_set(jsonb_set(blob, '{data,commitment}', $2), '{data,exchange}', $4)
             WHERE qid = $1 AND status = $3 AND blob->>'version' = 'V1'
             "#,
             qid,
             commitment,
             onchain::MeltStatusDiscriminants::Pending.to_string(),
+            exchange,
         )
         .execute(&self.pool)
         .await
@@ -1853,6 +1894,7 @@ mod tests {
                 target: bitcoin::Amount::from_sat(8),
                 wallet_key: None,
                 reclaim: None,
+                reserve: None,
             };
             let (qid, discriminant, expiry, blob) = onchain_mintop_to_row(op.clone()).unwrap();
             assert_eq!(blob["data"][field], cashu_json);

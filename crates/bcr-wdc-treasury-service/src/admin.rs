@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::extract::{Json, Path, State};
 use bcr_common::{
     cashu, ecash,
-    wire::{exchange as wire_exchange, treasury as wire_treasury},
+    wire::{clowder as wire_clowder, exchange as wire_exchange, treasury as wire_treasury},
 };
 // ----- local imports
 use crate::{
@@ -113,6 +113,39 @@ pub async fn generate_fees_token(
         token: token.to_string(),
         total,
         unit,
+    };
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn add_reserve(
+    State(ctrl): State<Arc<onchain::Service>>,
+    Json(request): Json<wire_clowder::AddReserveRequest>,
+) -> Result<Json<wire_clowder::AddReserveResponse>> {
+    let now = time::OffsetDateTime::now_utc();
+    let response = ctrl.add_reserve(request, now).await?;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn get_reserve(
+    State(ctrl): State<Arc<onchain::Service>>,
+    Path(reserve_id): Path<uuid::Uuid>,
+) -> Result<Json<wire_clowder::AddReserveResponse>> {
+    let response = ctrl.get_reserve(reserve_id).await?;
+    Ok(Json(response))
+}
+
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn treasury_balance(
+    State(ctrl): State<Arc<vault::Service>>,
+) -> Result<Json<wire_treasury::TreasuryBalanceResponse>> {
+    let now = time::OffsetDateTime::now_utc();
+    let balance = ctrl.balance(now).await?;
+    let response = wire_treasury::TreasuryBalanceResponse {
+        debit: balance.debit.to_u64(),
+        debit_reserved: balance.debit_reserved.to_u64(),
+        credit: balance.credit.to_u64(),
     };
     Ok(Json(response))
 }

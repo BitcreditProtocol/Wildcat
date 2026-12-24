@@ -13,6 +13,13 @@ use crate::{error::Result, TStamp};
 pub use clients::WildcatCl;
 pub use service::Service;
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Balance {
+    pub debit: cashu::Amount,
+    pub debit_reserved: cashu::Amount,
+    pub credit: cashu::Amount,
+}
+
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait Repository: Send + Sync {
@@ -36,4 +43,5 @@ pub trait WildcatClient: Send + Sync {
         outputs: Vec<cashu::BlindedMessage>,
         now: TStamp,
     ) -> Result<Vec<cashu::BlindSignature>>;
+    async fn reserve(&self, ys: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()>;
 }
