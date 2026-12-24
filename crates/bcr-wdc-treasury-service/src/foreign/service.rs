@@ -123,7 +123,10 @@ impl Service {
             let foreign_expiration = TStamp::from_unix_timestamp(foreign_unix_expiration as i64)
                 .map_err(|_| Error::InvalidInput(String::from("foreign expiry date parse")))?;
             let foreign_date = foreign_expiration.date();
-            let keyset = self.keys.get_keyset_with_expiration(foreign_date).await?;
+            let keyset = self
+                .keys
+                .get_keyset_with_expiration(foreign_date, k_info.unit)
+                .await?;
             let mut secrets = Vec::new();
             for (fp, hash) in fps_hashes {
                 let amount = cashu::Amount::from(fp.amount);
@@ -616,7 +619,8 @@ mod tests {
             .times(1)
             .returning(|_, _| Ok(()));
         let foreign_kid = foreign_keyset.id;
-        let foreign_info = ecash::KeySetInfo::from(foreign_info);
+        let mut foreign_info = ecash::KeySetInfo::from(foreign_info);
+        foreign_info.unit = ecash::CurrencyUnit::usd();
         clowder
             .expect_get_keyset_info()
             .with(eq(foreign_pk), eq(cashu::Id::from(foreign_kid)))
@@ -640,9 +644,9 @@ mod tests {
             .times(1)
             .returning(|_, _, _| Ok(()));
         keys.expect_get_keyset_with_expiration()
-            .with(eq(expiration.date()))
+            .with(eq(expiration.date()), eq(ecash::CurrencyUnit::usd()))
             .times(1)
-            .returning(move |_| Ok(cloned_keyset.clone()));
+            .returning(move |_, _| Ok(cloned_keyset.clone()));
         let cloned_keyset = myself_keyset.clone();
         keys.expect_sign().times(1).returning(move |blinds| {
             let mut signatures = Vec::with_capacity(blinds.len());
@@ -718,7 +722,8 @@ mod tests {
             .returning(move |_| Ok((cloned_url.clone(), foreign_pk)));
         let foreign_kid = foreign_keyset.id;
         let foreign_pk = foreign_kp.public_key();
-        let foreign_info = ecash::KeySetInfo::from(foreign_info);
+        let mut foreign_info = ecash::KeySetInfo::from(foreign_info);
+        foreign_info.unit = ecash::CurrencyUnit::usd();
         clowder
             .expect_get_keyset_info()
             .with(eq(foreign_pk), eq(cashu::Id::from(foreign_kid)))
@@ -728,9 +733,9 @@ mod tests {
         myself_keyset.final_expiry = Some(expiration.unix_timestamp() as u64);
         let cloned_keyset = bcr_wdc_utils::keys::to_keyset(&myself_keyset.clone(), None);
         keys.expect_get_keyset_with_expiration()
-            .with(eq(expiration.date()))
+            .with(eq(expiration.date()), eq(ecash::CurrencyUnit::usd()))
             .times(1)
-            .returning(move |_| Ok(cloned_keyset.clone()));
+            .returning(move |_, _| Ok(cloned_keyset.clone()));
         let cloned_keyset = myself_keyset.clone();
         keys.expect_sign().times(1).returning(move |blinds| {
             let mut signatures = Vec::with_capacity(blinds.len());
@@ -890,7 +895,7 @@ mod tests {
         let cloned_keyset = bcr_wdc_utils::keys::to_keyset(&myself_keyset, None);
         keys.expect_get_keyset_with_expiration()
             .times(1)
-            .returning(move |_| Ok(cloned_keyset.clone()));
+            .returning(move |_, _| Ok(cloned_keyset.clone()));
         keys.expect_sign().times(1).returning(move |blinds| {
             Ok(blinds
                 .iter()
@@ -1034,7 +1039,7 @@ mod tests {
         let cloned_keyset = bcr_wdc_utils::keys::to_keyset(&myself_keyset, None);
         let mut keys = crate::foreign::MockKeysClient::new();
         keys.expect_get_keyset_with_expiration()
-            .returning(move |_| Ok(cloned_keyset.clone()));
+            .returning(move |_, _| Ok(cloned_keyset.clone()));
         keys.expect_sign().returning(move |blinds| {
             Ok(blinds
                 .iter()

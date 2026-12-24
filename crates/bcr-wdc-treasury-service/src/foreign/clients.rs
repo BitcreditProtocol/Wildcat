@@ -28,10 +28,14 @@ pub struct CoreCl {
 
 #[async_trait]
 impl foreign::KeysClient for CoreCl {
-    async fn get_keyset_with_expiration(&self, expiration: time::Date) -> Result<ecash::KeySet> {
+    async fn get_keyset_with_expiration(
+        &self,
+        expiration: time::Date,
+        unit: ecash::CurrencyUnit,
+    ) -> Result<ecash::KeySet> {
         let kinfo = self
             .core
-            .get_or_create_keyset_with_expiration(expiration, ecash::DEFAULT_CURRENCY_UNIT)
+            .get_or_create_keyset_with_expiration(expiration, unit)
             .await?;
         let keyset = self.core.keys(kinfo.id.into()).await?;
         Ok(keyset)
