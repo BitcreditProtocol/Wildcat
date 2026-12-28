@@ -24,6 +24,7 @@ use crate::{
 /// how long the mint commitment for a swap stays valid
 const SWAP_COMMITMENT_EXPIRY: time::Duration = time::Duration::minutes(1);
 
+#[derive(Clone)]
 pub struct WildcatCl {
     pub core: Arc<CoreClient>,
     /// the local clowder node, to discover this mint's betas
@@ -130,5 +131,10 @@ impl vault::WildcatClient for WildcatCl {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let signatures = self.core.swap(inputs, outputs, commitment).await?;
         Ok(signatures.into_iter().map(From::from).collect())
+    }
+    async fn reserve(&self, ys: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()> {
+        let ys = ys.into_iter().map(|y| *y).collect();
+        self.core.reserve(ys, deadline).await?;
+        Ok(())
     }
 }

@@ -57,6 +57,12 @@ async fn main() {
             .await
             .expect("Failed to list vault proofs from SurrealDB");
         println!("   {} vault proofs in SurrealDB", pfs.len());
+        let pfs = surreal_vault
+            .reserve()
+            .dump()
+            .await
+            .expect("Failed to list reserve proofs from SurrealDB");
+        println!("   {} reserve proofs in SurrealDB", pfs.len());
         let onchain_mintops = surreal_onchain
             .dump_mintops()
             .await
@@ -172,6 +178,17 @@ async fn main() {
             .store_proofs(pfs)
             .await
             .expect("Failed to migrate vault proofs");
+        let sqlx_reserve = persistence::sqlx::DBVault::reserve(pool.clone());
+        let pfs = surreal_vault
+            .reserve()
+            .dump()
+            .await
+            .expect("Failed to list reserve proofs from SurrealDB");
+        println!("Found {} reserve proofs in SurrealDB", pfs.len());
+        sqlx_reserve
+            .store_proofs(pfs)
+            .await
+            .expect("Failed to migrate reserve proofs");
         surreal_vault
             .mark_migrated()
             .await

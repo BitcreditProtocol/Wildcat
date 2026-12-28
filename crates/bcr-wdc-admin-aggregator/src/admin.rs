@@ -7,7 +7,7 @@ use axum::{
 };
 use bcr_common::{
     cashu,
-    client::ebill::Error as EbillClientError,
+    client::{admin::treasury::Error as TreasuryClientError, ebill::Error as EbillClientError},
     core::BillId,
     ecash,
     wire::{
@@ -808,6 +808,21 @@ pub async fn collect_fees_token(
 }
 
 #[utoipa::path(
+    get,
+    path = endpoints::TREASURY_BALANCE,
+    responses (
+        (status = 200, description = "Successful response", body = wire_treasury::TreasuryBalanceResponse, content_type = "application/json"),
+    )
+)]
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
+pub async fn get_treasury_balance(
+    State(ctrl): State<AppController>,
+) -> Result<Json<wire_treasury::TreasuryBalanceResponse>> {
+    let response = ctrl.treasury_cl.treasury_balance().await?;
+    Ok(Json(response))
+}
+
+#[utoipa::path(
     post,
     path = endpoints::POST_CLOWDER_ADD_RESERVE,
     request_body(content = wire_clowder::AddReserveRequest, content_type = "application/json"),
@@ -820,7 +835,7 @@ pub async fn post_add_reserve(
     State(ctrl): State<AppController>,
     Json(req): Json<wire_clowder::AddReserveRequest>,
 ) -> Result<Json<wire_clowder::AddReserveResponse>> {
-    let response = ctrl.clwdr_cl.add_reserve(&req).await?;
+    let response = ctrl.treasury_cl.add_reserve(&req).await?;
     Ok(Json(response))
 }
 
@@ -840,7 +855,10 @@ pub async fn get_add_reserve_status(
     State(ctrl): State<AppController>,
     Path(rid): Path<Uuid>,
 ) -> Result<Json<wire_clowder::AddReserveResponse>> {
-    let response = ctrl.clwdr_cl.get_reserve(rid).await?;
+    let response = match ctrl.treasury_cl.get_reserve(rid).await {
+        Err(TreasuryClientError::ResourceNotFound(_)) => ctrl.clwdr_cl.get_reserve(rid).await?,
+        response => response?,
+    };
     Ok(Json(response))
 }
 

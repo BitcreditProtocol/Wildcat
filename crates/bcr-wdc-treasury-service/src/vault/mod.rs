@@ -1,4 +1,5 @@
 // ----- standard library imports
+use std::sync::Arc;
 // ----- extra library imports
 use async_trait::async_trait;
 use bcr_common::{cashu, ecash};
@@ -12,6 +13,16 @@ use crate::{error::Result, TStamp};
 
 pub use clients::WildcatCl;
 pub use service::Service;
+
+#[derive(Clone)]
+pub struct Reserve(pub Arc<Service>);
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Balance {
+    pub debit: cashu::Amount,
+    pub debit_reserved: cashu::Amount,
+    pub credit: cashu::Amount,
+}
 
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
@@ -36,4 +47,5 @@ pub trait WildcatClient: Send + Sync {
         outputs: Vec<cashu::BlindedMessage>,
         now: TStamp,
     ) -> Result<Vec<cashu::BlindSignature>>;
+    async fn reserve(&self, ys: Vec<cashu::PublicKey>, deadline: TStamp) -> Result<()>;
 }

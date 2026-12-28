@@ -782,12 +782,15 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////// vault::Repository
-    async fn init_surreal_vault_db() -> impl vault::Repository {
+    async fn init_surreal_vault_db() -> surreal::DBVault {
         let sdb = surrealdb::Surreal::<surrealdb::engine::any::Any>::init();
         sdb.connect("mem://").await.unwrap();
         sdb.use_ns("test").await.unwrap();
         sdb.use_db("test").await.unwrap();
-        surreal::DBVault { db: sdb }
+        surreal::DBVault {
+            db: sdb,
+            table: surreal::DBVault::PROOFS_TABLE,
+        }
     }
     fn init_inmemory_vault_db() -> impl vault::Repository {
         inmemory::VaultMap::default()
@@ -898,6 +901,28 @@ mod tests {
         assert!(remaining_ys.contains(&ys[2]));
     }
 
+    #[tokio::test]
+    async fn test_vault_does_not_list_the_reserve() {
+        let db = init_surreal_vault_db().await;
+        vault_does_not_list_the_reserve(db.clone(), db.reserve()).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_vault_does_not_list_the_reserve_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBVault::from_pool(pool.clone());
+        vault_does_not_list_the_reserve(db, sqlx::DBVault::reserve(pool)).await;
+    }
+    async fn vault_does_not_list_the_reserve(
+        vault: impl vault::Repository,
+        reserve: impl vault::Repository,
+    ) {
+        reserve.store_proofs(generate_test_proofs(3)).await.unwrap();
+        assert!(vault.list_ys().await.unwrap().is_empty());
+        let ys = reserve.list_ys().await.unwrap();
+        vault.delete_proofs(&ys).await.unwrap();
+        assert_eq!(reserve.list_ys().await.unwrap().len(), 3);
+    }
+
     //////////////////////////////////////////////////////////////////// onchain::Repository
     async fn init_surreal_onchain_db() -> impl onchain::Repository {
         let cfg = bcr_wdc_utils::surreal::DBConnConfig {
@@ -945,6 +970,7 @@ mod tests {
             expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
             wallet_key,
             reclaim: None,
+            reserve: None,
             status: onchain::MintStatus::Pending { blinds },
         };
         db.store_mintop(op.clone()).await.unwrap();
@@ -986,6 +1012,7 @@ mod tests {
             expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
             wallet_key: Some(wallet_key),
             reclaim: None,
+            reserve: None,
             status: onchain::MintStatus::Pending { blinds: vec![] },
         };
         db.store_mintop(op.clone()).await.unwrap();
@@ -1021,6 +1048,7 @@ mod tests {
             expiry: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
             wallet_key: Some(wallet_key),
             reclaim: None,
+            reserve: None,
             status: onchain::MintStatus::Expired,
         };
         db.store_mintop(op).await.unwrap();
@@ -1080,6 +1108,7 @@ mod tests {
             expiry: now + time::Duration::hours(1),
             wallet_key: None,
             reclaim: None,
+            reserve: None,
             status: onchain::MintStatus::Pending { blinds },
         };
         db.store_mintop(op.clone()).await.unwrap();
@@ -1113,6 +1142,8 @@ mod tests {
             target: bitcoin::Amount::from_sat(1000),
             available: 2000,
             fees: 10,
+            credit_fee: 0,
+            exchange: None,
             address: String::from("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC"),
             wallet_key,
             commitment: Some(commitment),
@@ -1174,12 +1205,14 @@ mod tests {
             .commitment
             .is_none());
         let commitment = signature_tests::random_schnorr_signature();
-        db.set_meltop_commitment(first.qid, commitment)
+        db.set_meltop_commitment(first.qid, commitment, None)
             .await
             .unwrap();
         let loaded = db.load_meltop(first.qid).await.unwrap();
         assert_eq!(loaded.commitment, Some(commitment));
-        let err = db.set_meltop_commitment(Uuid::new_v4(), commitment).await;
+        let err = db
+            .set_meltop_commitment(Uuid::new_v4(), commitment, None)
+            .await;
         assert!(matches!(err, Err(Error::ResourceNotFound(_))));
     }
 
@@ -1224,6 +1257,8 @@ mod tests {
             target: bitcoin::Amount::from_sat(outflow / 2),
             available: outflow + 10,
             fees: 10,
+            credit_fee: 0,
+            exchange: None,
             address: String::from("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC"),
             wallet_key: core::generate_random_keypair().public_key().into(),
             commitment: None,
@@ -1232,5 +1267,77 @@ mod tests {
             input_ys: vec![core::generate_random_keypair().public_key().into()],
             status: onchain::MeltStatus::Pending,
         }
+    }
+
+    fn generate_premints() -> Vec<cashu::PreMint> {
+        let (_, keyset) = core_tests::generate_random_ecash_keyset();
+        let keyset = core::keys::to_keyset(&keyset, None);
+        cashu::PreMintSecrets::random(
+            keyset.id.into(),
+            cashu::Amount::from(5u64),
+            &cashu::amount::SplitTarget::None,
+            &core::keys::to_fee_and_amounts(&keyset),
+        )
+        .unwrap()
+        .secrets
+    }
+
+    #[tokio::test]
+    async fn test_onchain_treasury_secrets_roundtrip() {
+        let db = surreal::DBOnChain::new(bcr_wdc_utils::surreal::DBConnConfig {
+            connection: "mem://".to_string(),
+            namespace: "test".to_string(),
+            database: "test".to_string(),
+        })
+        .await
+        .unwrap();
+        onchain_treasury_secrets_roundtrip(db).await;
+    }
+    #[::sqlx::test(migrations = "../../migrations")]
+    #[ignore = "requires DATABASE_URL with CREATEDB permission"]
+    async fn test_onchain_treasury_secrets_roundtrip_sqlx(pool: ::sqlx::PgPool) {
+        let db = sqlx::DBOnChain::from_pool(pool);
+        onchain_treasury_secrets_roundtrip(db).await;
+    }
+    async fn onchain_treasury_secrets_roundtrip(db: impl onchain::Repository) {
+        let now = time::OffsetDateTime::now_utc();
+        let reserve = onchain::ReserveMint {
+            reserve_id: Uuid::new_v4(),
+            premints: generate_premints(),
+        };
+        let mintop = onchain::MintOperation {
+            qid: Uuid::new_v4(),
+            kid: reserve.premints[0].blinded_message.keyset_id,
+            target: bitcoin::Amount::from_sat(5),
+            recipient: bitcoin::Address::from_str("n28b7b8HZcrBqeabbjwGRbo8q9JLcusYFC").unwrap(),
+            expiry: now + time::Duration::hours(1),
+            wallet_key: Some(core::generate_random_keypair().public_key()),
+            reclaim: None,
+            reserve: Some(reserve.clone()),
+            status: onchain::MintStatus::Pending { blinds: vec![] },
+        };
+        db.store_mintop(mintop.clone()).await.unwrap();
+        let loaded = db.load_reserve_mintop(reserve.reserve_id).await.unwrap();
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.qid, mintop.qid);
+        assert_eq!(loaded.reserve.unwrap().premints, reserve.premints);
+        let unknown = db.load_reserve_mintop(Uuid::new_v4()).await.unwrap();
+        assert!(unknown.is_none());
+
+        let (_, keyset) = core_tests::generate_random_ecash_keyset();
+        let exchange = onchain::CreditExchange {
+            premints: generate_premints(),
+            proofs: core_tests::generate_random_ecash_proofs(&keyset, &[cashu::Amount::from(4u64)]),
+        };
+        let mut meltop = generate_meltop(100, now);
+        meltop.credit_fee = 1;
+        let commitment = secp256k1::schnorr::Signature::from_slice(&[1; 64]).unwrap();
+        db.store_meltop(meltop.clone(), now).await.unwrap();
+        db.set_meltop_commitment(meltop.qid, commitment, Some(exchange.clone()))
+            .await
+            .unwrap();
+        let loaded = db.load_meltop(meltop.qid).await.unwrap();
+        assert_eq!(loaded.credit_fee, 1);
+        assert_eq!(loaded.exchange, Some(exchange));
     }
 }
