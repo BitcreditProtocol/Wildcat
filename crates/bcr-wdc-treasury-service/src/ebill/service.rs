@@ -1,11 +1,7 @@
 // ----- standard library imports
 // ----- extra library imports
 use bcr_common::{
-    cashu,
-    client::clowder::ClowderClientError,
-    core::{amount, BillId},
-    ecash,
-    rust_decimal::{Decimal, RoundingStrategy},
+    cashu, client::clowder::ClowderClientError, core::BillId, ecash, rust_decimal::Decimal,
     wire::mint as wire_mint,
 };
 use uuid::Uuid;
@@ -20,62 +16,6 @@ use crate::{
 
 const MINTING_EBILL_ATTEMPTS: u32 = 2;
 const MINTING_EBILL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// The rate e-bill records for a bill's request to pay, always priced in sats, and the bill
-/// sum it is paid with in sats. `btc_price` is quoted the way markets do, as the price of one
-/// bitcoin in the bill's currency (e.g. 45400 for a usd bill), and becomes the sats one unit
-/// of that currency is worth; a bill already in bitcoin needs no market price, so `btc_price`
-/// is ignored for sat and btc bills.
-fn request_to_pay_rate(
-    bill: amount::Amount,
-    btc_price: Decimal,
-) -> Result<(amount::ExchangeRate, bitcoin::Amount)> {
-    let invalid = |e: amount::Error| {
-        let msg = format!(
-            "cannot convert bill sum {} {} to sat: {e}",
-            bill.amount, bill.unit
-        );
-        Error::InvalidInput(msg)
-    };
-    if bill.unit == ecash::CurrencyUnit::btc() {
-        let rate = amount::ExchangeRate::btc_sat();
-        let amount = bill
-            .to_rate(rate)
-            .map_err(invalid)?
-            .convert(RoundingStrategy::MidpointNearestEven)
-            .map_err(invalid)?;
-        let amount = bitcoin::Amount::from_sat(amount.amount);
-        return Ok((rate, amount));
-    }
-    if bill.unit == ecash::CurrencyUnit::sat() {
-        let rate = amount::ExchangeRate::identity(ecash::CurrencyUnit::sat());
-        let amount = bitcoin::Amount::from_sat(bill.amount);
-        return Ok((rate, amount));
-    }
-    let sat_rate = amount::ExchangeRate::btc_sat()
-        .rate
-        .checked_div(btc_price)
-        .ok_or_else(|| {
-            let msg = format!(
-                "btc price {btc_price} is too small to convert bill sum {} {} to sat",
-                bill.amount, bill.unit
-            );
-            Error::InvalidInput(msg)
-        })?;
-    // one unit of the bill's currency is worth `sat_rate` sats
-    let rate = amount::ExchangeRate {
-        rate: sat_rate,
-        base: bill.unit,
-        quote: ecash::CurrencyUnit::sat(),
-    };
-    let sat_amount = bill
-        .to_rate(rate)
-        .map_err(invalid)?
-        .convert(RoundingStrategy::MidpointNearestEven)
-        .map_err(invalid)?;
-    assert_eq!(sat_amount.unit, ecash::CurrencyUnit::sat());
-    Ok((rate, bitcoin::Amount::from_sat(sat_amount.amount)))
-}
 
 fn is_same_op(a: &MintOperation, b: &MintOperation) -> bool {
     a.uid == b.uid
@@ -107,9 +47,16 @@ impl Service {
         bill_id: BillId,
         _now: TStamp,
     ) -> Result<()> {
-        let _kinfo = self.wildcatcl.info(kid).await?;
+        let kinfo = self.wildcatcl.info(kid).await?;
         // clowder registers the bill in the currency it is denominated in
         let bill_sum = self.wildcatcl.get_bill_amount(bill_id.clone()).await?;
+        if kinfo.unit != bill_sum.unit {
+            let msg = format!(
+                "{bill_id}: bill unit {} != {} keyset unit",
+                bill_sum.unit, kinfo.unit,
+            );
+            return Err(Error::InvalidInput(msg));
+        }
         let fee = amount.checked_sub(discounted).ok_or_else(|| {
             Error::InvalidInput(format!(
                 "discounted {discounted} exceeds bill amount {amount}"
@@ -309,7 +256,7 @@ impl Service {
     }
 
     /// `btc_price` is the price of one bitcoin in the bill's currency, see
-    /// [`request_to_pay_rate`]
+    /// [`bcr_wdc_utils::bill::request_to_pay_rate`]
     pub async fn request_to_pay_ebill(
         &self,
         bid: BillId,
@@ -317,7 +264,8 @@ impl Service {
         deadline: TStamp,
     ) -> Result<()> {
         let bill_sum = self.wildcatcl.get_bill_amount(bid.clone()).await?;
-        let (rate, sats) = request_to_pay_rate(bill_sum, btc_price)?;
+        let (rate, sats) = bcr_wdc_utils::bill::request_to_pay_rate(bill_sum, btc_price)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
         let (block_id, previous_block_hash) =
             self.wildcatcl.prepare_request_to_pay(bid.clone()).await?;
         let payment_address = self
@@ -339,7 +287,7 @@ impl Service {
 mod tests {
     use super::*;
     use crate::ebill::{MockClowderClient, MockRepository, MockVaultService, MockWildcatClient};
-    use bcr_common::{cashu, core_tests};
+    use bcr_common::{cashu, core::amount, core_tests};
     use bcr_wdc_utils::signatures::test_utils as signatures_test;
     use mockall::predicate::eq;
 
@@ -412,69 +360,6 @@ mod tests {
             repo: Box::new(repo),
             multiplier: 1,
         }
-    }
-
-    #[test]
-    fn request_to_pay_rate_usd_bill_priced_in_sats() {
-        // $10,000.00 at 50,000 usd per btc is 0.2 btc; one usd is 2000 sats
-        let bill = amount::Amount {
-            amount: 1_000_000,
-            unit: ecash::CurrencyUnit::usd(),
-        };
-        let (rate, sats) = request_to_pay_rate(bill, Decimal::new(50_000, 0)).unwrap();
-        let expected = amount::ExchangeRate {
-            rate: Decimal::new(2_000, 0),
-            base: ecash::CurrencyUnit::usd(),
-            quote: ecash::CurrencyUnit::sat(),
-        };
-        assert_eq!(rate, expected);
-        assert_eq!(sats, bitcoin::Amount::from_sat(20_000_000));
-    }
-
-    #[test]
-    fn request_to_pay_rate_usd_bill_rounds_to_sat() {
-        // $1.23 at 45,400 usd per btc is 2709.251... sats
-        let bill = amount::Amount {
-            amount: 123,
-            unit: ecash::CurrencyUnit::usd(),
-        };
-        let (_, sats) = request_to_pay_rate(bill, Decimal::new(45_400, 0)).unwrap();
-        assert_eq!(sats, bitcoin::Amount::from_sat(2_709));
-    }
-
-    #[test]
-    fn request_to_pay_rate_sat_bill_ignores_btc_price() {
-        let bill = amount::Amount {
-            amount: 1_234,
-            unit: ecash::CurrencyUnit::sat(),
-        };
-        let (rate, sats) = request_to_pay_rate(bill, Decimal::new(45_400, 0)).unwrap();
-        assert_eq!(
-            rate,
-            amount::ExchangeRate::identity(ecash::CurrencyUnit::sat())
-        );
-        assert_eq!(sats, bitcoin::Amount::from_sat(1_234));
-    }
-
-    #[test]
-    fn request_to_pay_rate_btc_bill_ignores_btc_price() {
-        let bill = amount::Amount {
-            amount: 150_000_000,
-            unit: ecash::CurrencyUnit::btc(),
-        };
-        let (rate, sats) = request_to_pay_rate(bill, Decimal::ZERO).unwrap();
-        assert_eq!(rate, amount::ExchangeRate::btc_sat());
-        assert_eq!(sats, bitcoin::Amount::from_sat(150_000_000));
-    }
-
-    #[test]
-    fn request_to_pay_rate_fiat_bill_rejects_non_positive_price() {
-        let bill = amount::Amount {
-            amount: 1_000,
-            unit: ecash::CurrencyUnit::new("eur").expect("unit"),
-        };
-        let err = request_to_pay_rate(bill, Decimal::ZERO).unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)));
     }
 
     fn sat_bill_sum() -> amount::Amount {

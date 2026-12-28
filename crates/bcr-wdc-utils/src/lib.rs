@@ -2,12 +2,12 @@
 // ----- extra library imports
 // ----- local modules
 pub mod attestation;
+pub mod bill;
 #[cfg(feature = "auth")]
 pub mod client;
 pub mod db;
 pub mod info;
 pub mod keys;
-pub mod limits;
 pub mod nut19;
 pub mod routine;
 pub mod signatures;
