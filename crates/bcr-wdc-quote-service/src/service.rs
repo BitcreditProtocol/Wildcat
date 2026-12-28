@@ -515,10 +515,12 @@ fn validate_basic_ebill_rules(bill: &BillInfo, now: TStamp) -> Result<()> {
     if credit_ends_at(bill.maturity_date)? <= now {
         return Err(Error::InvalidInput(String::from("bill matured")));
     }
-    let max = bcr_wdc_utils::limits::max_bill_sum(bill.sum.unit)
-        .ok_or(Error::UnsupportedUnit(bill.sum.unit))?;
-    if bill.sum.amount == 0 || bill.sum.amount >= max {
-        return Err(Error::InvalidInput(format!("0 < bill_amount < {max}",)));
+    if !bcr_wdc_utils::bill::verify_bill_sum(bill.sum) {
+        let msg = format!(
+            "bill sum {} {} outside the accepted limits",
+            bill.sum.amount, bill.sum.unit
+        );
+        return Err(Error::InvalidInput(msg));
     }
     Ok(())
 }
@@ -579,36 +581,37 @@ mod tests {
     fn test_validate_basic_ebill_rules_amount_bounds_per_unit() {
         let now = time::OffsetDateTime::now_utc();
         let mut bill = generate_random_bill();
-        let usd = ecash::CurrencyUnit::new("usd").unwrap();
-        let cap = bcr_wdc_utils::limits::max_bill_sum(usd).unwrap();
-
-        bill.sum = amount::Amount {
-            amount: 1,
-            unit: usd,
+        let is_invalid = |bill: &BillInfo| {
+            matches!(
+                validate_basic_ebill_rules(bill, now),
+                Err(Error::InvalidInput(_))
+            )
         };
-        assert!(validate_basic_ebill_rules(&bill, now).is_ok());
-        bill.sum.amount = cap - 1;
-        assert!(validate_basic_ebill_rules(&bill, now).is_ok());
-        bill.sum.amount = cap;
-        assert!(matches!(
-            validate_basic_ebill_rules(&bill, now),
-            Err(Error::InvalidInput(_))
-        ));
-        bill.sum.amount = 0;
-        assert!(matches!(
-            validate_basic_ebill_rules(&bill, now),
-            Err(Error::InvalidInput(_))
-        ));
 
-        // a currency without a cap is refused
+        bill.sum.unit = ecash::CurrencyUnit::usd();
+        bill.sum.amount = bcr_wdc_utils::bill::MIN_EBILL_SUM_USD_CENTS;
+        assert!(validate_basic_ebill_rules(&bill, now).is_ok());
+        bill.sum.amount = bcr_wdc_utils::bill::MAX_BILL_SUM_USD_CENTS;
+        assert!(validate_basic_ebill_rules(&bill, now).is_ok());
+        bill.sum.amount = bcr_wdc_utils::bill::MIN_EBILL_SUM_USD_CENTS - 1;
+        assert!(is_invalid(&bill));
+        bill.sum.amount = bcr_wdc_utils::bill::MAX_BILL_SUM_USD_CENTS + 1;
+        assert!(is_invalid(&bill));
+
+        bill.sum.unit = ecash::CurrencyUnit::sat();
+        bill.sum.amount = bcr_wdc_utils::bill::MIN_EBILL_SUM_SAT;
+        assert!(validate_basic_ebill_rules(&bill, now).is_ok());
+        bill.sum.amount = bcr_wdc_utils::bill::MIN_EBILL_SUM_SAT - 1;
+        assert!(is_invalid(&bill));
+        bill.sum.amount = 0;
+        assert!(is_invalid(&bill));
+
+        // a currency without limits is refused
         bill.sum = amount::Amount {
             amount: 1000,
             unit: ecash::CurrencyUnit::new("gbp").unwrap(),
         };
-        assert!(matches!(
-            validate_basic_ebill_rules(&bill, now),
-            Err(Error::UnsupportedUnit(_))
-        ));
+        assert!(is_invalid(&bill));
     }
 
     fn pending_quote_for(unit: ecash::CurrencyUnit, submitted: TStamp) -> Quote {
