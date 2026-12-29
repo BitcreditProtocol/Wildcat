@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bcr_common::{
     cashu,
-    client::admin::clowder::Client as ClowderClient,
+    client::{admin::clowder::Client as ClowderClient, mint::Client as MintClient},
     core::keys as core_keys,
     ecash,
     wire::{
@@ -56,7 +56,7 @@ impl WildcatCl {
         let request = wire_attestation::IssuanceAttestationRequest { alpha_id, inputs };
         let mut last_err = Error::Internal(String::from("no beta available for attestation"));
         for beta in betas {
-            let beta_cl = ClowderClient::new(beta.clowder);
+            let beta_cl = MintClient::new(beta.mint);
             let attestation = match beta_cl.post_attest_issuance(&request).await {
                 Ok(attestation) => attestation,
                 Err(e) => {
