@@ -1,6 +1,6 @@
 // ----- standard library imports
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     str::FromStr,
     sync::Arc,
 };
@@ -309,6 +309,7 @@ impl Service {
         Ok(offline_amount)
     }
 
+    /// one balance for each mint and currency unit
     pub async fn balance(&self, now: TStamp) -> Result<Vec<MintBalance>> {
         let now = now.unix_timestamp() as u64;
         let online_mint_ids: HashSet<_> = self
@@ -335,29 +336,31 @@ impl Service {
                 .chain(unsettled_by_kid.keys())
                 .copied()
                 .collect();
-            let mut mint_balance = MintBalance {
-                mint_id: *mint_id,
-                cr_settled: 0,
-                cr_unsettled: 0,
-                db_settled: 0,
-                db_unsettled: 0,
-            };
+            let mut by_unit = BTreeMap::new();
             for kid in kids {
                 let kinfo = self.clowder.get_keyset_info(mint_id, &kid).await?;
+                let unit_balance = by_unit.entry(kinfo.unit).or_insert(MintBalance {
+                    mint_id: *mint_id,
+                    unit: kinfo.unit,
+                    cr_settled: 0,
+                    cr_unsettled: 0,
+                    db_settled: 0,
+                    db_unsettled: 0,
+                });
                 let kid_matured = is_matured(kinfo.final_expiry, now);
                 let settled = settled_by_kid.remove(&kid).unwrap_or_default();
                 let unsettled = unsettled_by_kid.remove(&kid).unwrap_or_default();
                 // overflow shouldn't happen, proofs are checked on acceptance
                 // each mint can mint no more than 21 million coins, and the amount is u64
                 if kid_matured {
-                    mint_balance.db_settled += settled;
-                    mint_balance.db_unsettled += unsettled;
+                    unit_balance.db_settled += settled;
+                    unit_balance.db_unsettled += unsettled;
                 } else {
-                    mint_balance.cr_settled += settled;
-                    mint_balance.cr_unsettled += unsettled;
+                    unit_balance.cr_settled += settled;
+                    unit_balance.cr_unsettled += unsettled;
                 }
             }
-            balances.push(mint_balance);
+            balances.extend(by_unit.into_values());
         }
         Ok(balances)
     }
@@ -1170,6 +1173,7 @@ mod tests {
             |mint_id, cr_settled: u64, cr_unsettled: u64, db_settled: u64, db_unsettled: u64| {
                 MintBalance {
                     mint_id,
+                    unit: ecash::DEFAULT_CURRENCY_UNIT,
                     cr_settled,
                     cr_unsettled,
                     db_settled,
@@ -1182,6 +1186,65 @@ mod tests {
             expected(unsettled_only, 0, 2, 0, 32)
         );
         assert_eq!(by_mint[&both], expected(both, 16, 4, 0, 64));
+    }
+
+    #[tokio::test]
+    async fn balance_of_a_mint_is_split_by_unit() {
+        let mint_id = core::generate_random_keypair().public_key();
+        let (sat_info, sat_keyset) = core_tests::generate_random_ecash_keyset();
+        let (usd_info, usd_keyset) = core_tests::generate_random_ecash_keyset();
+        let sat_info = ecash::KeySetInfo::from(sat_info);
+        let mut usd_info = ecash::KeySetInfo::from(usd_info);
+        usd_info.unit = ecash::CurrencyUnit::usd();
+        let mut infos = HashMap::new();
+        for mut info in [sat_info, usd_info] {
+            info.final_expiry = None;
+            infos.insert(cashu::Id::from(info.id), info);
+        }
+        let sats = core_tests::generate_random_ecash_proofs(&sat_keyset, &[8.into()]);
+        let cents = core_tests::generate_random_ecash_proofs(&usd_keyset, &[2.into()]);
+        let held = cents.clone();
+
+        let mut online_repo = crate::foreign::MockOnlineRepository::new();
+        online_repo
+            .expect_list_foreign_pks()
+            .returning(move || Ok(vec![mint_id]));
+        online_repo
+            .expect_list()
+            .returning(move |_| Ok([sats.clone(), cents.clone()].concat()));
+        let mut offline_repo = crate::foreign::MockOfflineRepository::new();
+        offline_repo
+            .expect_list_foreign_pks()
+            .returning(|| Ok(vec![]));
+        offline_repo
+            .expect_load_proofs()
+            .returning(move |_| Ok(held.clone()));
+        let mut clowder = crate::foreign::MockClowderClient::new();
+        clowder
+            .expect_get_keyset_info()
+            .returning(move |_, kid| Ok(infos[kid].clone()));
+        let service = Service {
+            online_repo: Arc::new(online_repo),
+            ..redeem_service(offline_repo, crate::foreign::MockKeysClient::new(), clowder)
+        };
+
+        let balances = service.balance(TStamp::now_utc()).await.unwrap();
+
+        let balance = |unit, db_settled, db_unsettled| MintBalance {
+            mint_id,
+            unit,
+            cr_settled: 0,
+            cr_unsettled: 0,
+            db_settled,
+            db_unsettled,
+        };
+        assert_eq!(
+            balances,
+            vec![
+                balance(ecash::DEFAULT_CURRENCY_UNIT, 8, 0),
+                balance(ecash::CurrencyUnit::usd(), 2, 2),
+            ]
+        );
     }
 
     fn redeem_service(

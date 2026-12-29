@@ -25,6 +25,7 @@ pub use service::Service;
 #[derive(Debug, Clone, PartialEq)]
 pub struct MintBalance {
     pub mint_id: secp256k1::PublicKey,
+    pub unit: ecash::CurrencyUnit,
     // balance is split into credit/debit based on keyset's expiration date
     // settled: amount of foreign proofs that have been redeemed
     // unsettled: amount of foreign proofs that have not been redeemed yet, the issuing mint is

@@ -7,6 +7,7 @@ use bcr_common::{
     client::{
         admin::{clowder::Client as ClowderClient, treasury::SUError},
         core::Client as CoreClient,
+        mint::Client as MintClient,
     },
     ecash,
     wire::{attestation as wire_attestation, clowder as wire_clowder, keys as wire_keys},
@@ -45,7 +46,7 @@ impl WildcatCl {
         };
         let mut last_err = Error::Internal(String::from("no beta available for attestation"));
         for beta in betas {
-            let beta_cl = ClowderClient::new(beta.clowder);
+            let beta_cl = MintClient::new(beta.mint);
             let attestation = match beta_cl.post_attest_issuance(&request).await {
                 Ok(attestation) => attestation,
                 Err(e) => {

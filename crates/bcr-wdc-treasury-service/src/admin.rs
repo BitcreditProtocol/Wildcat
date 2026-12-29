@@ -1,7 +1,7 @@
 // ----- standard library imports
 use std::sync::Arc;
 // ----- extra library imports
-use axum::extract::{Json, Path, State};
+use axum::extract::{Json, Path, Query, State};
 use bcr_common::{
     cashu, ecash,
     wire::{exchange as wire_exchange, treasury as wire_treasury},
@@ -96,12 +96,20 @@ pub async fn store_fees_proofs(
     Ok(Json(response))
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct FeesTokenParams {
+    /// the unit of the collected fees, sat if not given
+    #[serde(default)]
+    unit: ecash::CurrencyUnit,
+}
+
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(ctrl))]
 pub async fn generate_fees_token(
     State(ctrl): State<Arc<vault::Service>>,
+    Query(params): Query<FeesTokenParams>,
 ) -> Result<Json<wire_treasury::FeesTokenResponse>> {
     let now = time::OffsetDateTime::now_utc();
-    let token = ctrl.generate_token(now).await?;
+    let token = ctrl.generate_token(params.unit, now).await?;
     let total = token.value()?.to_u64();
     let unit = token
         .unit()
@@ -121,8 +129,7 @@ impl From<foreign::MintBalance> for wire_treasury::ForeignBalanceEntry {
     fn from(balance: foreign::MintBalance) -> Self {
         Self {
             mint_id: balance.mint_id,
-            // foreign balances are not yet tracked per unit
-            unit: ecash::DEFAULT_CURRENCY_UNIT,
+            unit: balance.unit,
             cr_settled: balance.cr_settled,
             cr_unsettled: balance.cr_unsettled,
             db_settled: balance.db_settled,

@@ -39,7 +39,8 @@ impl WdcClient for WildcatCl {
         unit: ecash::CurrencyUnit,
         redemption_date: time::Date,
     ) -> Result<cashu::Id> {
-        if unit != ecash::DEFAULT_CURRENCY_UNIT {
+        // a btc sum counts satoshis: its keyset would issue sat e-cash under another name
+        if unit == ecash::CurrencyUnit::btc() {
             return Err(Error::InvalidInput(String::from(
                 "currency unit not supported yet",
             )));

@@ -1,7 +1,7 @@
 // ----- standard library imports
 use std::sync::Arc;
 // ----- extra library imports
-use axum::extract::{Json, Path, State};
+use axum::extract::{Json, Path, Query, State};
 use bcr_common::{
     cashu,
     client::ebill::Client as EbillClient,
@@ -31,18 +31,26 @@ pub async fn new_keyset(
     Ok(Json(kinfo.into()))
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct FeesTokenParams {
+    /// the unit of the collected fees, sat if not given
+    #[serde(default)]
+    unit: ecash::CurrencyUnit,
+}
+
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(vault_srvc, core_srvc, clowder))]
 pub async fn generate_fees_token(
     State(vault_srvc): State<Arc<vault::Service>>,
     State(core_srvc): State<Arc<core::Service>>,
     State(clowder): State<Arc<ClowderClient>>,
+    Query(params): Query<FeesTokenParams>,
 ) -> Result<Json<wire_treasury::FeesTokenResponse>> {
     let now = time::OffsetDateTime::now_utc();
     let wdc_cl = vault::WildcatCl {
         core: core_srvc,
         clowder,
     };
-    let token = vault_srvc.generate_token(&wdc_cl, now).await?;
+    let token = vault_srvc.generate_token(&wdc_cl, params.unit, now).await?;
     let total = token.value()?.to_u64();
     let unit = token
         .unit()

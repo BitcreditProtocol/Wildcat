@@ -40,6 +40,8 @@ pub enum Error {
     ClowderRestClient(#[from] bcr_common::client::admin::clowder::Error),
     #[error("ebill client {0}")]
     EbillClient(#[from] bcr_common::client::ebill::Error),
+    #[error("foreign mint client {0}")]
+    MintClient(#[from] bcr_common::client::mint::Error),
     #[error("bcr_common::wallet {0}")]
     BcrWallet(#[from] bcr_common::wallet::Error),
     #[error("bcr_common::core::swap::wallet {0}")]
@@ -144,6 +146,7 @@ impl axum::response::IntoResponse for Error {
                 }
             }
             Error::EbillClient(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
+            Error::MintClient(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
             Error::BcrWallet(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
             Error::BcrSwapWallet(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
             Error::DB(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),

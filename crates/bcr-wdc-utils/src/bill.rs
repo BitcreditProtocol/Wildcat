@@ -82,7 +82,7 @@ pub fn request_to_pay_rate(
     let sat_amount = bill
         .to_rate(rate)
         .map_err(invalid)?
-        .convert(RoundingStrategy::MidpointNearestEven)
+        .convert(RoundingStrategy::ToPositiveInfinity)
         .map_err(invalid)?;
     assert_eq!(sat_amount.unit, CurrencyUnit::sat());
     Ok((rate, bitcoin::Amount::from_sat(sat_amount.amount)))
@@ -140,14 +140,14 @@ mod tests {
     }
 
     #[test]
-    fn request_to_pay_rate_usd_bill_rounds_to_sat() {
+    fn request_to_pay_rate_usd_bill_rounds_up_like_ebill() {
         // $1.23 at 45,400 usd per btc is 2709.251... sats
         let bill = amount::Amount {
             amount: 123,
             unit: CurrencyUnit::usd(),
         };
         let (_, sats) = request_to_pay_rate(bill, Decimal::new(45_400, 0)).unwrap();
-        assert_eq!(sats, bitcoin::Amount::from_sat(2_709));
+        assert_eq!(sats, bitcoin::Amount::from_sat(2_710));
     }
 
     #[test]
