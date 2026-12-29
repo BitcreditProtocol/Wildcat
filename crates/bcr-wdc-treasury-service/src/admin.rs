@@ -129,8 +129,7 @@ impl From<foreign::MintBalance> for wire_treasury::ForeignBalanceEntry {
     fn from(balance: foreign::MintBalance) -> Self {
         Self {
             mint_id: balance.mint_id,
-            // foreign balances are not yet tracked per unit
-            unit: ecash::DEFAULT_CURRENCY_UNIT,
+            unit: balance.unit,
             cr_settled: balance.cr_settled,
             cr_unsettled: balance.cr_unsettled,
             db_settled: balance.db_settled,
