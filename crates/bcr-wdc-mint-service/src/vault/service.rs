@@ -58,6 +58,26 @@ impl Service {
         Ok(())
     }
 
+    /// the stored proofs among `ys` that are in `unit`, and the infos of their keysets
+    async fn load_unit(
+        &self,
+        wdc_cl: &dyn WildcatClient,
+        ys: Vec<cashu::PublicKey>,
+        unit: ecash::CurrencyUnit,
+    ) -> Result<(Vec<cashu::Proof>, HashMap<cashu::Id, ecash::KeySetInfo>)> {
+        let mut proofs = self.repo.load_proofs(ys).await?;
+        let kids: HashSet<cashu::Id> = proofs.iter().map(|p| p.keyset_id).collect();
+        let mut kinfos = HashMap::with_capacity(kids.len());
+        for kid in kids {
+            let kinfo = wdc_cl.keyset_info(kid).await?;
+            if kinfo.unit == unit {
+                kinfos.insert(kid, kinfo);
+            }
+        }
+        proofs.retain(|p| kinfos.contains_key(&p.keyset_id));
+        Ok((proofs, kinfos))
+    }
+
     /// while the vault holds more than `MERGE_THRESHOLD` unspent proofs, swaps the
     /// `MERGE_THRESHOLD` smallest ones into fewer, larger ones and replaces them in the vault.
     /// Stops as soon as the smallest proofs cannot be reduced.
@@ -68,9 +88,10 @@ impl Service {
         _locked: &tokio::sync::MutexGuard<'_, ()>,
         wdc_cl: &dyn WildcatClient,
         unspent_ys: Vec<cashu::PublicKey>,
+        unit: ecash::CurrencyUnit,
         now: TStamp,
     ) -> Result<Vec<cashu::Proof>> {
-        let unspent = self.repo.load_proofs(unspent_ys).await?;
+        let (unspent, kinfos) = self.load_unit(wdc_cl, unspent_ys, unit).await?;
         // the beta attestation needs the DLEQ proof, proofs stored without it cannot be swapped
         let (mut swappable, kept): (Vec<cashu::Proof>, Vec<cashu::Proof>) =
             unspent.into_iter().partition(|p| p.dleq.is_some());
@@ -79,15 +100,10 @@ impl Service {
             return Ok(swappable);
         }
         let kids: HashSet<cashu::Id> = swappable.iter().map(|p| p.keyset_id).collect();
-        let mut kinfos = HashMap::with_capacity(kids.len());
         let mut keysets = HashMap::with_capacity(kids.len());
         for kid in kids {
-            kinfos.insert(kid, wdc_cl.keyset_info(kid).await?);
             keysets.insert(kid, wdc_cl.keys(kid).await?);
         }
-        // WARNING: merging only sats proofs
-        swappable
-            .retain(|p| kinfos.get(&p.keyset_id).unwrap().unit == ecash::DEFAULT_CURRENCY_UNIT);
         while swappable.len() > MERGE_THRESHOLD {
             // smallest proofs first, grouped by keyset: merged ones move towards the back and
             // leave room for the small proofs of the other keysets
@@ -139,17 +155,19 @@ impl Service {
         Ok(swappable)
     }
 
+    /// a token holds a single unit: the fees collected in any other unit stay in the vault
     pub async fn generate_token(
         &self,
         wdc_cl: &dyn WildcatClient,
+        unit: ecash::CurrencyUnit,
         now: TStamp,
     ) -> Result<bcr_common::wallet::Token> {
         let locked = self.mergelock.lock().await;
         let (unspent_ys, other_ys) = self.clean_local(wdc_cl).await?;
         // core refuses to swap proofs that are not unspent, so only those are merged
-        let mut proofs = self.merge(&locked, wdc_cl, unspent_ys, now).await?;
+        let mut proofs = self.merge(&locked, wdc_cl, unspent_ys, unit, now).await?;
         if !other_ys.is_empty() {
-            proofs.extend(self.repo.load_proofs(other_ys).await?);
+            proofs.extend(self.load_unit(wdc_cl, other_ys, unit).await?.0);
         }
         let proofs: bcr_common::ecash::Proofs = proofs
             .into_iter()
@@ -157,14 +175,10 @@ impl Service {
             .collect::<std::result::Result<_, ecash::Error>>()
             .map_err(|e| Error::InvalidInput(BRError::Generic(e.to_string())))?;
         let memo = format!("Treasury token generated at {now}");
-        // WARNING: empty token until we figure out how to handle multi-currency fees
-        let token = bcr_common::wallet::BitcrTokenV5::new(
-            self.mint_id.clone(),
-            ecash::DEFAULT_CURRENCY_UNIT.into(),
-            proofs,
-        )
-        .with_mint_url(self.my_url.to_string())
-        .with_memo(memo);
+        let token =
+            bcr_common::wallet::BitcrTokenV5::new(self.mint_id.clone(), unit.into(), proofs)
+                .with_mint_url(self.my_url.to_string())
+                .with_memo(memo);
         Ok(token.into())
     }
 }
@@ -293,7 +307,10 @@ mod tests {
             .unwrap();
 
         let now = time::OffsetDateTime::now_utc();
-        let token = service.generate_token(&wdc_cl, now).await.unwrap();
+        let token = service
+            .generate_token(&wdc_cl, ecash::DEFAULT_CURRENCY_UNIT, now)
+            .await
+            .unwrap();
 
         assert_eq!(vault_amounts(&repo).await, vec![1, 16]);
         assert_eq!(token_amounts(&token, keyset_info), vec![1, 16]);
@@ -328,10 +345,49 @@ mod tests {
             .unwrap();
 
         let now = time::OffsetDateTime::now_utc();
-        let token = service.generate_token(&wdc_cl, now).await.unwrap();
+        let token = service
+            .generate_token(&wdc_cl, ecash::DEFAULT_CURRENCY_UNIT, now)
+            .await
+            .unwrap();
 
         assert_eq!(vault_amounts(&repo).await, vec![1, 2, 4]);
         assert_eq!(token_amounts(&token, keyset_info), vec![1, 2, 4]);
+    }
+
+    /// each unit is exported on its own, the proofs of the other stay in the vault
+    #[tokio::test]
+    async fn generate_token_exports_a_single_unit() {
+        let (sat_info, sat_keyset) = core_tests::generate_random_ecash_keyset();
+        let (mut usd_info, usd_keyset) = core_tests::generate_random_ecash_keyset();
+        usd_info.unit = ecash::CurrencyUnit::usd();
+        let repo = VaultMap::default();
+        let infos = HashMap::from([
+            (cashu::Id::from(sat_keyset.id), sat_info.clone()),
+            (cashu::Id::from(usd_keyset.id), usd_info.clone()),
+        ]);
+        let mut wdc_cl = MockWildcatClient::new();
+        wdc_cl.expect_check_spent().returning(unspent_states);
+        wdc_cl
+            .expect_keyset_info()
+            .returning(move |kid| Ok(ecash::KeySetInfo::from(infos[&kid].clone())));
+        let service = vault_service(repo.clone());
+        for proofs in [
+            issue_proofs(&sat_keyset, &[2, 8]),
+            issue_proofs(&usd_keyset, &[1, 64]),
+        ] {
+            service.store_proofs(proofs).await.unwrap();
+        }
+
+        for (info, expected) in [(sat_info, vec![2, 8]), (usd_info, vec![1, 64])] {
+            let token = service
+                .generate_token(&wdc_cl, info.unit, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+
+            assert_eq!(token.unit(), Some(info.unit.into()));
+            assert_eq!(token_amounts(&token, info), expected);
+        }
+        assert_eq!(vault_amounts(&repo).await, vec![1, 2, 8, 64]);
     }
 
     /// proofs without DLEQ cannot be attested, so they stay in the vault untouched
@@ -350,7 +406,10 @@ mod tests {
             .unwrap();
 
         let now = time::OffsetDateTime::now_utc();
-        let token = service.generate_token(&wdc_cl, now).await.unwrap();
+        let token = service
+            .generate_token(&wdc_cl, ecash::DEFAULT_CURRENCY_UNIT, now)
+            .await
+            .unwrap();
 
         assert_eq!(vault_amounts(&repo).await, vec![1, 16, 16]);
         assert_eq!(token_amounts(&token, keyset_info), vec![1, 16, 16]);
@@ -387,6 +446,10 @@ mod tests {
                 .collect())
         });
         repo.expect_delete_proofs().times(1).returning(|_| Ok(()));
+        let info = keyset_info.clone();
+        wdc_cl
+            .expect_keyset_info()
+            .returning(move |_| Ok(ecash::KeySetInfo::from(info.clone())));
         let loaded = proofs.clone();
         repo.expect_load_proofs()
             .times(1)
@@ -398,7 +461,10 @@ mod tests {
             mergelock: Default::default(),
         };
         let now = time::OffsetDateTime::now_utc();
-        let token = service.generate_token(&wdc_cl, now).await.unwrap();
+        let token = service
+            .generate_token(&wdc_cl, ecash::DEFAULT_CURRENCY_UNIT, now)
+            .await
+            .unwrap();
         let encoded = token.to_string();
         assert!(encoded.starts_with("bitcrrC"), "{encoded}");
         assert_eq!(Token::from_str(&encoded).unwrap(), token);
