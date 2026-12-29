@@ -223,9 +223,15 @@ mod tests {
     async fn online_exchange_refuses_inputs_of_mixed_units() {
         let (sat_info, sat_keyset) = core_tests::generate_random_ecash_keyset();
         let (usd_info, usd_keyset) = core_tests::generate_random_ecash_keyset();
-        let sat_info = ecash::KeySetInfo::from(sat_info);
-        let mut usd_info = ecash::KeySetInfo::from(usd_info);
-        usd_info.unit = ecash::CurrencyUnit::usd();
+        let expiry = cashu::util::unix_time() + 86400;
+        let priced = |info: ecash::KeySetInfo, unit| ecash::KeySetInfo {
+            unit,
+            input_fee_ppk: 0,
+            final_expiry: Some(expiry),
+            ..info
+        };
+        let sat_info = priced(sat_info.into(), ecash::CurrencyUnit::sat());
+        let usd_info = priced(usd_info.into(), ecash::CurrencyUnit::usd());
         let amounts = [cashu::Amount::from(8)];
         let inputs = [
             core_tests::generate_random_ecash_proofs(&sat_keyset, &amounts),
@@ -257,7 +263,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(res, Err(Error::InvalidInput(_))));
+        assert!(matches!(res, Err(Error::InvalidInput(m)) if m.contains("mix currency units")));
     }
 
     #[test]
