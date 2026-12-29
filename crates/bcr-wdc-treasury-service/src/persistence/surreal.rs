@@ -222,6 +222,8 @@ struct OnChainMintOperationDBEntry {
     wallet_key: Option<String>,
     #[serde(default)]
     reclaim: Option<MintReclaimDBEntry>,
+    #[serde(default)]
+    reserve: Option<onchain::ReserveMint>,
     status: MintStatusDBEntry,
 }
 impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
@@ -234,6 +236,7 @@ impl From<onchain::MintOperation> for OnChainMintOperationDBEntry {
             expiry: op.expiry,
             wallet_key: op.wallet_key.map(|key| key.to_string()),
             reclaim: op.reclaim.map(Into::into),
+            reserve: op.reserve,
             status: op.status.into(),
         }
     }
@@ -250,6 +253,7 @@ impl From<OnChainMintOperationDBEntry> for onchain::MintOperation {
                 .wallet_key
                 .map(|key| secp256k1::PublicKey::from_str(&key).expect("wallet_key <--> String")),
             reclaim: op.reclaim.map(Into::into),
+            reserve: op.reserve,
             status: op.status.into(),
         }
     }
@@ -320,9 +324,13 @@ struct OnChainMeltOpDbEntry {
     available: u64,
     target: bitcoin::Amount,
     fees: u64,
+    #[serde(default)]
+    credit_fee: u64,
     #[serde(with = "time::serde::rfc3339")]
     expiry: TStamp,
     commitment: Option<String>,
+    #[serde(default)]
+    exchange: Option<onchain::CreditExchange>,
     input_ys: Vec<String>,
     fp_digest: [u8; 32],
     status: MeltStatusDBEntry,
@@ -336,6 +344,8 @@ impl From<OnChainMeltOpDbEntry> for onchain::MeltOperation {
             available: entry.available,
             target: entry.target,
             fees: entry.fees,
+            credit_fee: entry.credit_fee,
+            exchange: entry.exchange,
             expiry: entry.expiry,
             status: entry.status.into(),
             commitment: entry.commitment.map(|c| {
@@ -360,6 +370,8 @@ fn convert_to_onchainmeltop(op: onchain::MeltOperation, table: &str) -> OnChainM
         available: op.available,
         target: op.target,
         fees: op.fees,
+        credit_fee: op.credit_fee,
+        exchange: op.exchange,
         expiry: op.expiry,
         commitment: op.commitment.map(|c| c.to_string()),
         input_ys: op.input_ys.into_iter().map(|y| y.to_string()).collect(),
@@ -487,6 +499,22 @@ impl onchain::Repository for DBOnChain {
         result
             .map(Into::into)
             .ok_or_else(|| Error::ResourceNotFound(qid.to_string()))
+    }
+
+    async fn load_reserve_mintop(
+        &self,
+        reserve_id: Uuid,
+    ) -> Result<Option<onchain::MintOperation>> {
+        let entry: Option<OnChainMintOperationDBEntry> = self
+            .db
+            .query("SELECT * FROM type::table($table) WHERE reserve.reserve_id = $reserve_id")
+            .bind(("table", Self::MINTS_TABLE))
+            .bind(("reserve_id", reserve_id))
+            .await
+            .map_err(|e| Error::DB(anyhow!(e)))?
+            .take(0)
+            .map_err(|e| Error::DB(anyhow!(e)))?;
+        Ok(entry.map(Into::into))
     }
 
     async fn list_pending_mintops(&self) -> Result<Vec<Uuid>> {
@@ -679,14 +707,16 @@ impl onchain::Repository for DBOnChain {
         &self,
         qid: Uuid,
         commitment: secp256k1::schnorr::Signature,
+        exchange: Option<onchain::CreditExchange>,
     ) -> Result<()> {
         ensure_writable(&self.db, Self::MIGRATION_KEY).await?;
         let rid = RecordId::from_table_key(Self::MELTS_TABLE, qid);
         let entry: Option<OnChainMeltOpDbEntry> = self
             .db
-            .query("UPDATE $rid SET commitment = $commitment WHERE status.status = $status")
+            .query("UPDATE $rid SET commitment = $commitment, exchange = $exchange WHERE status.status = $status")
             .bind(("rid", rid))
             .bind(("commitment", commitment.to_string()))
+            .bind(("exchange", exchange))
             .bind(("status", onchain::MeltStatusDiscriminants::Pending))
             .await
             .map_err(|e| Error::DB(anyhow!(e)))?
@@ -1689,10 +1719,12 @@ impl std::convert::From<VaultProofDBEntry> for cashu::Proof {
 #[derive(Debug, Clone)]
 pub struct DBVault {
     pub(super) db: Surreal<Any>,
+    pub(super) table: &'static str,
 }
 
 impl DBVault {
-    const PROOFS_TABLE: &'static str = "vault_proofs";
+    pub(super) const PROOFS_TABLE: &'static str = "vault_proofs";
+    const RESERVE_TABLE: &'static str = "reserve_proofs";
     const MIGRATION_KEY: &'static str = "vault";
 
     pub async fn new(config: surreal::DBConnConfig) -> SurrealResult<Self> {
@@ -1700,14 +1732,24 @@ impl DBVault {
         db_connection.connect(config.connection).await?;
         db_connection.use_ns(config.namespace).await?;
         db_connection.use_db(config.database).await?;
-        Ok(Self { db: db_connection })
+        Ok(Self {
+            db: db_connection,
+            table: Self::PROOFS_TABLE,
+        })
+    }
+
+    pub fn reserve(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            table: Self::RESERVE_TABLE,
+        }
     }
 
     pub async fn dump(&self) -> Result<Vec<cashu::Proof>> {
         let entries: Vec<VaultProofDBEntry> = self
             .db
             .query("SELECT * FROM type::table($table)")
-            .bind(("table", Self::PROOFS_TABLE))
+            .bind(("table", self.table))
             .await
             .map_err(|e| Error::DB(anyhow!(e)))?
             .take(0)
@@ -1731,13 +1773,13 @@ impl vault::Repository for DBVault {
         let mut entries: Vec<VaultProofDBEntry> = Vec::with_capacity(proofs.len());
         for proof in proofs {
             let y = proof.y()?;
-            let rid = RecordId::from_table_key(Self::PROOFS_TABLE, y.to_string());
+            let rid = RecordId::from_table_key(self.table, y.to_string());
             let entry = VaultProofDBEntry { id: rid, proof };
             entries.push(entry);
         }
         let _: Vec<VaultProofDBEntry> = self
             .db
-            .insert(Self::PROOFS_TABLE)
+            .insert(self.table)
             .content(entries)
             .await
             .map_err(|e| Error::DB(anyhow!(e)))?;
@@ -1747,7 +1789,7 @@ impl vault::Repository for DBVault {
     async fn load_proofs(&self, ys: Vec<cashu::PublicKey>) -> Result<Vec<cashu::Proof>> {
         let mut proofs = Vec::with_capacity(ys.len());
         for y in ys {
-            let rid = RecordId::from_table_key(Self::PROOFS_TABLE, y.to_string());
+            let rid = RecordId::from_table_key(self.table, y.to_string());
             let entry: Option<VaultProofDBEntry> = self
                 .db
                 .select(rid)
@@ -1764,7 +1806,7 @@ impl vault::Repository for DBVault {
         let rids: Vec<RecordId> = self
             .db
             .query("SELECT VALUE id FROM type::table($table)")
-            .bind(("table", Self::PROOFS_TABLE))
+            .bind(("table", self.table))
             .await
             .map_err(|e| Error::DB(anyhow!(e)))?
             .take(0)
@@ -1781,7 +1823,7 @@ impl vault::Repository for DBVault {
     async fn delete_proofs(&self, ys: &[cashu::PublicKey]) -> Result<()> {
         ensure_writable(&self.db, Self::MIGRATION_KEY).await?;
         for y in ys {
-            let rid = RecordId::from_table_key(Self::PROOFS_TABLE, y.to_string());
+            let rid = RecordId::from_table_key(self.table, y.to_string());
             let _: Option<VaultProofDBEntry> = self
                 .db
                 .delete(rid)
@@ -1945,7 +1987,10 @@ mod tests {
         sdb.connect("mem://").await.unwrap();
         sdb.use_ns("test").await.unwrap();
         sdb.use_db("test").await.unwrap();
-        DBVault { db: sdb }
+        DBVault {
+            db: sdb,
+            table: DBVault::PROOFS_TABLE,
+        }
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ pub struct AppController {
     onchain: Arc<onchain::Service>,
     foreign: Arc<foreign::Service>,
     vault: Arc<vault::Service>,
+    reserve: vault::Reserve,
     clwdr_nats: Arc<ClowderNatsClient>,
     cache: Arc<dyn nut19::Cache>,
 }
@@ -93,6 +94,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         melt_quote_expiry_seconds,
         min_confirmations,
         melt_fee_ppk,
+        credit_exchange_fee_ppk,
         min_mint_threshold,
         mint_reclaim_fee,
         min_feerate_sat_per_vb,
@@ -139,6 +141,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         min_mint_threshold,
         mint_reclaim_fee,
         melt_fee_ppk,
+        credit_exchange_fee_ppk,
         min_feerate_sat_per_vb,
         alpha_id: my_pk,
         melts_in_flight: Default::default(),
@@ -276,18 +279,27 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         .is_migrated()
         .await
         .expect("Failed to read vault migration marker");
-    let vault_repo: Box<dyn vault::Repository> =
+    let (vault_repo, reserve_repo): (Box<dyn vault::Repository>, Box<dyn vault::Repository>) =
         match db_utils::select_db_backend("treasury vault", migrated, repository_new.clone()) {
-            db_utils::DBBackend::Surreal => Box::new(surreal_vault),
+            db_utils::DBBackend::Surreal => {
+                let reserve = surreal_vault.reserve();
+                (Box::new(surreal_vault), Box::new(reserve))
+            }
             db_utils::DBBackend::Postgres => {
                 let pool = pg_pool.clone().expect("PostgreSQL pool");
-                Box::new(persistence::sqlx::DBVault::from_pool(pool))
+                (
+                    Box::new(persistence::sqlx::DBVault::from_pool(pool.clone())),
+                    Box::new(persistence::sqlx::DBVault::reserve(pool)),
+                )
             }
             db_utils::DBBackend::DefaultPostgres => {
                 let pool = db_utils::postgres::connect(&repository_new)
                     .await
                     .expect("Failed to connect to PostgreSQL");
-                Box::new(persistence::sqlx::DBVault::from_pool(pool))
+                (
+                    Box::new(persistence::sqlx::DBVault::from_pool(pool.clone())),
+                    Box::new(persistence::sqlx::DBVault::reserve(pool)),
+                )
             }
         };
     let wdccl = vault::WildcatCl {
@@ -301,11 +313,19 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         .expect("Failed to get mint url");
     let my_url = cashu::MintUrl::from_str(url_response.mint_url.as_str())
         .expect("cashu::MintUrl == reqwest::Url");
+    let mint_id = bcr_common::core::NodeId::new(my_pk, info.network);
     let vault = vault::Service {
         repo: vault_repo,
+        wdc_cl: Box::new(wdccl.clone()),
+        my_url: my_url.clone(),
+        mint_id: mint_id.clone(),
+        mergelock: Default::default(),
+    };
+    let reserve = vault::Service {
+        repo: reserve_repo,
         wdc_cl: Box::new(wdccl),
         my_url,
-        mint_id: bcr_common::core::NodeId::new(my_pk, info.network),
+        mint_id,
         mergelock: Default::default(),
     };
 
@@ -317,6 +337,7 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         onchain: Arc::new(onchain),
         foreign: Arc::new(foreign),
         vault: Arc::new(vault),
+        reserve: vault::Reserve(Arc::new(reserve)),
         clwdr_nats: clowder_nats_client,
         cache,
     };
@@ -327,6 +348,10 @@ pub async fn init_app(cfg: config::App) -> (AppController, Vec<routine::RoutineH
         routine::RoutineHandle::new(
             onchain::MintOpMonitor {
                 srvc: app_ctrl.onchain.clone(),
+                vault: Arc::new(onchain::VaultSrvc {
+                    vault: app_ctrl.vault.clone(),
+                    reserve: app_ctrl.reserve.clone(),
+                }),
             },
             monitor_interval,
         ),
@@ -358,6 +383,7 @@ where
     Arc<onchain::Service>: FromRef<Cntrlr>,
     Arc<foreign::Service>: FromRef<Cntrlr>,
     Arc<vault::Service>: FromRef<Cntrlr>,
+    vault::Reserve: FromRef<Cntrlr>,
     Arc<ClowderNatsClient>: FromRef<Cntrlr>,
     Arc<dyn nut19::Cache>: FromRef<Cntrlr>,
 {
@@ -439,6 +465,12 @@ where
         .route(
             cl_treasury::admin_ep::FEES_TOKEN,
             get(admin::generate_fees_token),
+        )
+        .route(cl_treasury::admin_ep::ADD_RESERVE, post(admin::add_reserve))
+        .route(cl_treasury::admin_ep::GET_RESERVE, get(admin::get_reserve))
+        .route(
+            cl_treasury::admin_ep::TREASURY_BALANCE,
+            get(admin::treasury_balance),
         )
         .route(
             cl_treasury::admin_ep::DENIED_MELTOPS,

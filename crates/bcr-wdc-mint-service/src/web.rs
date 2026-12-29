@@ -275,6 +275,7 @@ pub async fn melt_onchain_config(
 ) -> Result<Json<wire_melt::MeltOnchainConfigResponse>> {
     let response = wire_melt::MeltOnchainConfigResponse {
         melt_fee_ppk: ctrl.melt_fee_ppk,
+        credit_exchange_fee_ppk: 0,
     };
     Ok(Json(response))
 }

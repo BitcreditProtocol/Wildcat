@@ -190,6 +190,7 @@ impl ClowderClient for ClowderCl {
             inputs: msg.inputs.clone(),
             address: msg.address.clone(),
             admin_fees: msg.melt_fee.to_sat(),
+            credit_fee: msg.credit_fee.to_sat(),
             network_fees: msg.network_fee,
             expiry: msg.expiry,
             wallet_key: msg.wallet_key,
@@ -217,6 +218,8 @@ impl ClowderClient for ClowderCl {
             commitment: req.commitment,
             fees: req.fees,
             network_fee: Some(req.network_fee),
+            credit_stored: vec![],
+            exchange_proofs: vec![],
         };
         let response = self.nats.melt_onchain(request).await?;
         Ok(response.txid)

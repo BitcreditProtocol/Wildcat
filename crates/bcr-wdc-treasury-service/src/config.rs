@@ -30,6 +30,8 @@ pub struct Onchain {
     pub mint_quote_expiry_seconds: u32,
     pub min_confirmations: u32,
     pub melt_fee_ppk: u64,
+    #[serde(default)]
+    pub credit_exchange_fee_ppk: u64,
     pub min_mint_threshold: bitcoin::Amount,
     #[serde(default = "default_mint_reclaim_fee")]
     pub mint_reclaim_fee: bitcoin::Amount,
