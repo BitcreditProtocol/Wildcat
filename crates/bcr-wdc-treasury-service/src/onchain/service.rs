@@ -11,8 +11,8 @@ use bcr_common::{
     core::mint::{issued, quote_id},
     ecash,
     wire::{
-        attestation as wire_attestation, clowder as wire_clowder, melt as wire_melt,
-        mint as wire_mint,
+        attestation as wire_attestation, clowder as wire_clowder, keys as wire_keys,
+        melt as wire_melt, mint as wire_mint,
     },
 };
 use bitcoin::secp256k1::PublicKey;
@@ -179,6 +179,7 @@ impl Service {
             .collect();
         bcr_wdc_utils::signatures::basic_fingerprints_checks(&core_fps)?;
         self.wdc.verify_fingerprints(&inputs.inputs).await?;
+        check_sat_inputs(self.wdc.as_ref(), &inputs.inputs).await?;
         // Unspent fingerprints
         let mut input_ys = inputs
             .inputs
@@ -643,6 +644,22 @@ impl Service {
 fn min_network_fee(tx_vsize: u64, feerate_sat_per_vb: f64) -> bitcoin::Amount {
     let fees_sat = (tx_vsize as f64 * feerate_sat_per_vb).ceil() as u64;
     bitcoin::Amount::from_sat(fees_sat)
+}
+
+/// a melt pays one satoshi for each unit burned, so only sat e-cash can be melted
+async fn check_sat_inputs(
+    wdc: &dyn WildcatClient,
+    inputs: &[wire_keys::ProofFingerprint],
+) -> Result<()> {
+    let kids: HashSet<cashu::Id> = inputs.iter().map(|fp| fp.keyset_id.into()).collect();
+    for kid in kids {
+        let unit = wdc.keyset_info(kid).await?.unit;
+        if unit != ecash::DEFAULT_CURRENCY_UNIT {
+            let msg = format!("{unit} e-cash cannot be melted on-chain");
+            return Err(Error::InvalidInput(msg));
+        }
+    }
+    Ok(())
 }
 
 async fn generate_fee_premints(
@@ -1183,6 +1200,9 @@ mod tests {
         wdc.expect_verify_fingerprints()
             .times(1)
             .returning(|_| Ok(()));
+        wdc.expect_keyset_info()
+            .times(1)
+            .returning(|kid| Ok(keyset_info_in(kid, ecash::DEFAULT_CURRENCY_UNIT)));
         wdc.expect_check_spendable().times(1).returning(|ys| {
             let mut states = Vec::with_capacity(ys.len());
             for y in ys {
@@ -1257,6 +1277,9 @@ mod tests {
         wdc.expect_verify_fingerprints()
             .times(1)
             .returning(|_| Ok(()));
+        wdc.expect_keyset_info()
+            .times(1)
+            .returning(|kid| Ok(keyset_info_in(kid, ecash::DEFAULT_CURRENCY_UNIT)));
         wdc.expect_check_spendable().times(1).returning(|ys| {
             let mut states = Vec::with_capacity(ys.len());
             for y in ys {
@@ -1703,6 +1726,15 @@ mod tests {
             .unwrap();
     }
 
+    fn keyset_info_in(kid: cashu::Id, unit: ecash::CurrencyUnit) -> ecash::KeySetInfo {
+        let (info, _) = core_tests::generate_random_ecash_keyset();
+        ecash::KeySetInfo {
+            id: kid.into(),
+            unit,
+            ..info.into()
+        }
+    }
+
     fn melt_quote_mocks() -> (MockWildcatClient, MockRepository, MockClowderClient) {
         let mut wdc = MockWildcatClient::new();
         let repo = MockRepository::new();
@@ -1714,6 +1746,8 @@ mod tests {
             .expect_verify_onchain_address()
             .returning(|addr| Ok(addr.assume_checked()));
         wdc.expect_verify_fingerprints().returning(|_| Ok(()));
+        wdc.expect_keyset_info()
+            .returning(|kid| Ok(keyset_info_in(kid, ecash::DEFAULT_CURRENCY_UNIT)));
         wdc.expect_check_spendable().returning(|ys| {
             Ok(ys
                 .into_iter()
@@ -1764,6 +1798,32 @@ mod tests {
             network_fee: bitcoin::Amount::from_sat(network_fee),
             wallet_key: core::generate_random_keypair().public_key(),
         }
+    }
+
+    #[tokio::test]
+    async fn melt_quote_refuses_ecash_of_another_unit() {
+        let (mut wdc, repo, mut clowder) = (
+            MockWildcatClient::new(),
+            MockRepository::new(),
+            MockClowderClient::new(),
+        );
+        clowder
+            .expect_authenticate_attestation()
+            .returning(|_, _| Ok(()));
+        wdc.expect_verify_fingerprints().returning(|_| Ok(()));
+        wdc.expect_keyset_info()
+            .times(1)
+            .returning(|kid| Ok(keyset_info_in(kid, ecash::CurrencyUnit::usd())));
+        let service = melt_service(wdc, repo, clowder);
+
+        let response = service
+            .create_onchain_melt_quote(
+                melt_quote_request(&[512, 512], 800, 216),
+                time::OffsetDateTime::now_utc(),
+            )
+            .await;
+
+        assert!(matches!(response, Err(Error::InvalidInput(m)) if m.contains("usd")));
     }
 
     #[test]
