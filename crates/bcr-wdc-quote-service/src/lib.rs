@@ -78,6 +78,7 @@ pub async fn init_app(cfg: AppConfig) -> (AppController, RoutineHandle) {
     let quotes_repository: Box<dyn persistence::Repository> = match backend {
         db::DBBackend::Surreal => Box::new(surreal_quotes),
         db::DBBackend::Postgres | db::DBBackend::DefaultPostgres => {
+            db::postgres::run_migration(&quotes_new).await;
             let pool = db::postgres::connect(&quotes_new)
                 .await
                 .expect("Failed to connect to PostgreSQL");
